@@ -1,6 +1,6 @@
 # DPSS: Dynamic Proactive Secret Sharing
 
-Reference implementation for the paper submitted to ACM CCS 2026 (anonymous submission).
+Reference implementation for the paper submitted to IEEE TIFS.
 
 ---
 
