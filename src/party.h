@@ -1,46 +1,21 @@
-// party.h
 #pragma once
 #include "kzg.h"
 #include "bls.h"
-#include <map>
-#include <set>
-#include <optional>
+#include <unordered_map>
+#include <vector>
 
-// ----------------------------------------------------------------
-// ShareData: what a party stores for a given sharing instance
-// ----------------------------------------------------------------
+// What a party stores for one shared secret.
 struct ShareData {
-    G1 C;       // KZG commitment to the polynomial
-    Fr  share;  // f(i), party's share value
-    G1  witness;// w_i, evaluation witness
+    G1 C;        // KZG commitment to the sharing polynomial
+    Fr share;    // f(i)
+    G1 witness;  // evaluation witness for f(i)
 };
 
-// ----------------------------------------------------------------
-// CoupledShareData: used in Handoff preparation
-// For old committee P: holds (C, u_i, w_i) for [u]_t
-// For new committee P': holds (Chat, uhat_i, what_i) for [uhat]_t'
-// ----------------------------------------------------------------
-struct CoupledShareEntry {
-    // old committee side
-    G1 C;
-    Fr  u;
-    G1  w;
-    bool hasOld = false;
-
-    // new committee side
-    G1 Chat;
-    Fr  uhat;
-    G1  what;
-    bool hasNew = false;
-};
-
-// ----------------------------------------------------------------
-// BatchStore: stores n'-t' coupled sharings for a specific
-// (P, t, P', t') configuration, produced by BatchGeneration
-// ----------------------------------------------------------------
+// Committee configuration (P, t, P', t') that a batch of coupled sharings
+// was generated for.
 struct BatchKey {
-    std::vector<size_t> old_ids;  // sorted ids of old committee
-    std::vector<size_t> new_ids;  // sorted ids of new committee
+    std::vector<size_t> old_ids;  // sorted ids of the old committee
+    std::vector<size_t> new_ids;  // sorted ids of the new committee
     size_t t;
     size_t t_prime;
 
@@ -57,7 +32,7 @@ struct BatchKeyHash {
             seed ^= std::hash<size_t>{}(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
         };
         for (auto id : k.old_ids) hash_combine(id);
-        hash_combine(0xDEADBEEF); // separator
+        hash_combine(0xDEADBEEF);  // separates the two id lists
         for (auto id : k.new_ids) hash_combine(id);
         hash_combine(k.t);
         hash_combine(k.t_prime);
@@ -65,59 +40,33 @@ struct BatchKeyHash {
     }
 };
 
-// One slot in the batch: a single coupled sharing with witnesses/commitments
+// One coupled sharing ([r]_t, [rhat]_t') produced by Batch Generation.
 struct BatchSlot {
     // old committee side
     G1 C_r;     // commitment to [r]_t
-    Fr  r;      // r_i share value
-    G1  w_r;    // witness for r_i
+    Fr r;       // share r_i
+    G1 w_r;     // witness for r_i
 
     // new committee side
     G1 Chat_r;  // commitment to [rhat]_t'
-    Fr  rhat;   // rhat_i share value
-    G1  what_r; // witness for rhat_i
+    Fr rhat;    // share rhat_i
+    G1 what_r;  // witness for rhat_i
 };
 
-// ----------------------------------------------------------------
-// Party: represents a single participant
-// ----------------------------------------------------------------
-class Party {
-public:
-    size_t id;
+// Unused batch slots of one party, keyed by committee configuration.
+using BatchStore = std::unordered_map<BatchKey, std::vector<BatchSlot>, BatchKeyHash>;
+// Batch stores of all parties, indexed by party id.
+using BatchStoreMap = std::unordered_map<size_t, BatchStore>;
+
+// A participant with its BLS key pair and proof of possession.
+struct Party {
+    size_t     id = 0;
     BLSKeyPair bls_kp;
     BLSPoP     bls_pop;
-
-    // Current share of the secret (set after Share or Handoff)
-    std::optional<ShareData> secret_share;
-
-    // Storage for coupled sharing preparation (per dealer index)
-    // old side: indexed by dealer id
-    std::map<size_t, Fr>  U;   // u^{(j)}_i
-    std::map<size_t, G1>  W;   // w^{(j)}_i
-    std::map<size_t, G1>  C_map; // C^{(j)}
-
-    // new side
-    std::map<size_t, Fr>  Uhat;
-    std::map<size_t, G1>  What;
-    std::map<size_t, G1>  Chat_map;
-
-    // Batch storage: BatchKey -> list of unused BatchSlots
-    std::unordered_map<BatchKey, std::vector<BatchSlot>, BatchKeyHash> batch_store;
-
-    // Corrupted dealer set (marked during FIN verification)
-    std::set<size_t> corrupted_dealers;
 
     Party() = default;
     explicit Party(size_t _id) : id(_id) {
         bls_kp  = BLS_KeyGen();
         bls_pop = BLS_GenPoP(bls_kp.sk, bls_kp.pk);
     }
-
-    // Erase all old-epoch secrets (called after successful Handoff)
-    void eraseOldSecrets() {
-        U.clear(); W.clear(); C_map.clear();
-        Uhat.clear(); What.clear(); Chat_map.clear();
-        // secret_share will be overwritten by new share
-    }
 };
-// ====== END OF FILE: party.h ======

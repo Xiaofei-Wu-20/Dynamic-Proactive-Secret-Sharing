@@ -1,6 +1,4 @@
-// reconstruct.cpp
 #include "reconstruct.h"
-#include <stdexcept>
 
 // ================================================================
 // Reconstructor
@@ -16,34 +14,39 @@ void Reconstructor::receiveShare(const ReconRec& rec) {
     received_ids_.insert(rec.party_id);
 }
 
-std::optional<Fr> Reconstructor::optimisticReconstruct() {
-    if (received_.size() < t_prime_ + 2) return std::nullopt;
-
-    // Subset A: first t'+1 shares
-    std::vector<Fr> xs_A, ys_A;
+Polynomial Reconstructor::reconstructCandidate() const {
+    std::vector<Fr> xs, ys;
+    xs.reserve(t_prime_ + 1);
+    ys.reserve(t_prime_ + 1);
     for (size_t k = 0; k <= t_prime_; k++) {
-        xs_A.push_back(int_to_Fr((int64_t)received_[k].party_id));
-        ys_A.push_back(received_[k].share);
+        xs.push_back(int_to_Fr((int64_t)received_[k].party_id));
+        ys.push_back(received_[k].share);
     }
-
-    // Subset B: offset by 1 (overlapping with A by t' points)
-    std::vector<Fr> xs_B, ys_B;
-    for (size_t k = 1; k <= t_prime_ + 1; k++) {
-        xs_B.push_back(int_to_Fr((int64_t)received_[k].party_id));
-        ys_B.push_back(received_[k].share);
-    }
-
-    // Directly evaluate both subsets at x=0 without building full polynomials.
-    // If both agree, all t'+2 shares lie on the same degree-t' polynomial,
-    // so no corruption is present and the result is correct.
-    Fr sA = lagrange_eval_at_zero(xs_A, ys_A);
-    Fr sB = lagrange_eval_at_zero(xs_B, ys_B);
-
-    if (sA == sB) return sA;
-    return std::nullopt;
+    return lagrange_interpolate(xs, ys);
 }
 
-std::optional<Fr> Reconstructor::worstPathReconstruct() {
+bool Reconstructor::pointsAgree(const Polynomial& a) const {
+    // At least 2t'+1 examined points are needed: with fewer, the t' corrupted
+    // shares could place all of them on a wrong degree-t' curve.
+    if (received_.size() < 2 * t_prime_ + 1) return false;
+
+    for (size_t k = t_prime_ + 1; k < received_.size(); k++) {
+        Fr x  = int_to_Fr((int64_t)received_[k].party_id);
+        Fr ai = poly_eval(a, x);
+        if (!(ai == received_[k].share)) return false;
+    }
+    return true;
+}
+
+bool Reconstructor::commitmentAgrees(const Polynomial& a) const {
+    // Only used when fewer than 2t'+1 shares have arrived; see refresh.cpp.
+    if (received_.size() >= 2 * t_prime_ + 1) return false;
+
+    G1 C_a = KZG_Commit(kzg_pk_, a);
+    return C_a == C_s_;
+}
+
+std::optional<Fr> Reconstructor::pessimisticReconstruct() {
     std::vector<Fr> valid_xs, valid_ys;
 
     for (const auto& rec : received_) {
@@ -53,7 +56,7 @@ std::optional<Fr> Reconstructor::worstPathReconstruct() {
             valid_xs.push_back(zeta);
             valid_ys.push_back(rec.share);
             if (valid_xs.size() == t_prime_ + 1) {
-                // Directly evaluate at x=0; no need for the full polynomial.
+                // No witness is produced here, so evaluating at zero suffices.
                 return lagrange_eval_at_zero(valid_xs, valid_ys);
             }
         }
@@ -62,24 +65,25 @@ std::optional<Fr> Reconstructor::worstPathReconstruct() {
 }
 
 std::optional<ReconResult> Reconstructor::tryReconstruct() {
-    // 11.8: Return cached result immediately on repeated calls.
     if (cached_result_.has_value()) return cached_result_;
 
-    // Need at least t'+1 shares to attempt worst-path reconstruction.
+    last_path_ = ReconPath::None;
     if (received_.size() < t_prime_ + 1) return std::nullopt;
 
     ReconResult result;
+    std::optional<Fr> s_opt;
 
-    // Try optimistic path first (requires t'+2 shares, O(t) cost).
-    // In the common case (no corruptions), this succeeds quickly.
-    auto s_opt = optimisticReconstruct();
+    Polynomial a = reconstructCandidate();
 
-    // Fall back to worst path (requires t'+1 valid shares, O(t^2) cost).
-    // This handles the n=2t+1 minimum configuration where only t+1 honest
-    // parties exist, as well as cases where corrupted shares cause the
-    // optimistic check to fail.
-    if (!s_opt.has_value()) {
-        s_opt = worstPathReconstruct();
+    if (pointsAgree(a)) {
+        last_path_ = ReconPath::Points;
+        s_opt      = a.empty() ? int_to_Fr(0) : a[0];   // constant term a_0
+    } else if (commitmentAgrees(a)) {
+        last_path_ = ReconPath::Commitment;
+        s_opt      = a.empty() ? int_to_Fr(0) : a[0];
+    } else {
+        s_opt = pessimisticReconstruct();
+        if (s_opt.has_value()) last_path_ = ReconPath::Pessimistic;
     }
 
     if (!s_opt.has_value()) {
@@ -90,8 +94,6 @@ std::optional<ReconResult> Reconstructor::tryReconstruct() {
     result.success = true;
     result.secret  = s_opt.value();
 
-    // Cache so subsequent calls skip all interpolation work.
     cached_result_ = result;
     return cached_result_;
 }
-// ====== END OF FILE: reconstruct.cpp ======

@@ -1,11 +1,7 @@
-// batch_gen.cpp
 #include "batch_gen.h"
 #include <stdexcept>
 
-// ================================================================
-// Helper: apply Vandermonde row k to a vector of Fr values
-// result = sum_j M[k][j] * vals[j]
-// ================================================================
+// sum_j M[k][j] * vals[j]
 static Fr apply_vandermonde_row_Fr(
     const std::vector<std::vector<Fr>>& M,
     size_t k,
@@ -21,11 +17,7 @@ static Fr apply_vandermonde_row_Fr(
     return result;
 }
 
-// ================================================================
-// Helper: apply Vandermonde row k to a vector of G1 elements
-// result = sum_j M[k][j] * elems[j]  (group operation)
-// Handles identity elements (isZero/clear) as 0
-// ================================================================
+// sum_j M[k][j] * elems[j] in G1
 static G1 apply_vandermonde_row_G1(
     const std::vector<std::vector<Fr>>& M,
     size_t k,
@@ -40,15 +32,6 @@ static G1 apply_vandermonde_row_G1(
         G1::add(result, result, term);
     }
     return result;
-}
-
-// ================================================================
-// Ensure G1 identity for missing entries
-// Replace any "null" sentinel with G1 identity
-// We use a separate validity flag vector
-// ================================================================
-static G1 G1_identity() {
-    G1 g; g.clear(); return g;
 }
 
 // ================================================================
@@ -68,7 +51,6 @@ BatchOutput BatchGen_Old(const BatchInput& input) {
 
     size_t out_count = n_prime - t_prime;
 
-    // Build Vandermonde matrix M in F^{out_count x n_prime}
     auto M = build_vandermonde(out_count, n_prime);
 
     BatchOutput out;
@@ -82,17 +64,11 @@ BatchOutput BatchGen_Old(const BatchInput& input) {
         out.r[k] = apply_vandermonde_row_Fr(M, k, input.U);
 
         // w^{(k)}_i = prod_j (w^{(j)}_i)^{M[k][j]}
-        //           = G1 linear combination
         out.w_r[k] = apply_vandermonde_row_G1(M, k, input.W);
 
         // C([r^{(k)}]_t) = prod_j C([u^{(j)}]_t)^{M[k][j]}
         out.C_r[k] = apply_vandermonde_row_G1(M, k, input.C);
     }
-
-    // new side not used for old-only parties
-    out.rhat.clear();
-    out.what_r.clear();
-    out.Chat_r.clear();
 
     return out;
 }
@@ -128,24 +104,15 @@ BatchOutput BatchGen_New(const BatchInput& input) {
         out.Chat_r[k] = apply_vandermonde_row_G1(M, k, input.Chat);
     }
 
-    // C_r = Σ_j M[k][j] * C([u^{(j)}]_t)  — derived from public commitments.
-    // Even new-only parties can compute this independently since C is broadcast.
-    // If C is provided (non-empty), compute C_r; otherwise leave empty.
+    // The commitments C([u^{(j)}]_t) are public, so a party of the new
+    // committee derives C_r without holding old-side shares.
     if (!input.C.empty()) {
         if (input.C.size() != n_prime)
             throw std::invalid_argument("BatchGen_New: C size mismatch");
         out.C_r.resize(out_count);
-        for (size_t k = 0; k < out_count; k++) {
+        for (size_t k = 0; k < out_count; k++)
             out.C_r[k] = apply_vandermonde_row_G1(M, k, input.C);
-        }
-    } else {
-        out.C_r.clear();
     }
-
-    // old-side shares not available for new-only parties
-    out.r.clear();
-    out.w_r.clear();
 
     return out;
 }
-// ====== END OF FILE: batch_gen.cpp ======

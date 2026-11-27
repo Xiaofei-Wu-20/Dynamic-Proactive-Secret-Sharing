@@ -1,16 +1,12 @@
-// bls.cpp
 #include "bls.h"
-#include <sstream>
-#include <stdexcept>
 #include <mutex>
+#include <stdexcept>
 
 // ================================================================
-// Infrastructure
+// Generator and hash functions
 // ================================================================
 
-// Cache the fixed generator h to avoid re-hashing to G2 on every call.
-// BLS_get_h() returns the same constant point for the entire program lifetime;
-// hashAndMapToG2 involves a hash step plus a map-to-curve step, which is costly.
+// h is a constant obtained by hashing to G2, so it is derived once.
 static const G2& get_cached_h() {
     static G2 h_cached;
     static std::once_flag flag;
@@ -32,7 +28,6 @@ G1 BLS_H(const std::string& msg) {
 }
 
 G1 BLS_H_pop(const G2& pk) {
-    // Serialize pk to string, then hash
     std::string pk_str = pk.getStr(16);
     std::string tagged = "DPSS_BLS_HPOP|" + pk_str;
     G1 result;
@@ -64,7 +59,8 @@ G1 BLS_Sign(const Fr& sk, const std::string& msg) {
 // ================================================================
 // Verify: e(sigma, h) == e(H(m), pk)
 //
-// Optimisation: merge two pairings into one millerLoop + finalExp.
+// Evaluated as e(sigma, h) * e(-H(m), pk) == 1 with two Miller loops and a
+// single final exponentiation.
 // ================================================================
 bool BLS_Verify(const G2& pk, const std::string& msg, const G1& sigma) {
     const G2& h = get_cached_h();
@@ -129,10 +125,8 @@ G2 BLS_AggPK(const std::vector<G2>& pks) {
 // ================================================================
 // VerifyAgg: e(sigma, h) == e(H(m), apk)
 //
-// Optimisation: merge two independent pairings into one millerLoop + finalExp.
-// Standard check: e(sigma, h) / e(H(m), apk) == 1
-// Equivalent to: finalExp(millerLoop(sigma, h) * millerLoop(-H(m), apk)) == 1
-// Requires only one finalExp (the most expensive step), saving ~40% pairing time.
+// Evaluated as e(sigma, h) * e(-H(m), apk) == 1 with two Miller loops and a
+// single final exponentiation.
 // ================================================================
 bool BLS_VerifyAgg(const std::vector<G2>& pks,
                    const std::string& msg,
@@ -142,8 +136,6 @@ bool BLS_VerifyAgg(const std::vector<G2>& pks,
     G1 hm  = BLS_H(msg);
     G2 apk = BLS_AggPK(pks);
 
-    // Negate hm so we can use a single finalExp:
-    // e(sigma, h) * e(-hm, apk) == GT::one()
     G1 neg_hm;
     G1::neg(neg_hm, hm);
 
@@ -177,12 +169,3 @@ const G2& BLSRegistry::getPK(size_t id) const {
 bool BLSRegistry::isRegistered(size_t id) const {
     return registry_.find(id) != registry_.end();
 }
-
-std::vector<size_t> BLSRegistry::getAllIds() const {
-    std::vector<size_t> ids;
-    ids.reserve(registry_.size());
-    for (const auto& kv : registry_)
-        ids.push_back(kv.first);
-    return ids;
-}
-// ====== END OF FILE: bls.cpp ======

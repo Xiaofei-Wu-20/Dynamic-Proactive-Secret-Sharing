@@ -1,33 +1,22 @@
 #!/usr/bin/env python3
 """
-evaluation/plot_op_cost_comparison.py
+Estimated computation cost of our scheme and of FaB-DPSS (Figure 4).
 
-GKM22 vs Ours: weighted cryptographic operation cost comparison (Figure 4).
-
-Groups 10 cryptographic operations into 4 categories shown as stacked bars:
-  - Pairing-based verification: KZG.VerifyEval + KZG.VerifyDeg + BLS.Verify + BLS.VerifyAgg
-  - Commitment & Evaluation:    KZG.Commit + KZG.ProveDeg + KZG.Eval
-  - Signing:                    BLS.Sign
-  - Lagrange interpolation:     Lagrange.Interp + Lagrange.EvalZero
-
-Each operation count is multiplied by its measured latency (from micro-benchmarks)
-to obtain a weighted computational cost estimate.
-Y-axis: "Estimated computational cost (s)" — an analytical lower bound
-based on micro-benchmark measurements.
-
-Layout: 1x3 subplots (Share / Handoff / Reconstruct).
-Each n group has 4 bars:
-  [GKM22-Opt, Ours-Opt | gap | GKM22-Worst, Ours-Worst]
-GKM22 bars use hatch fill; Ours bars use solid fill.
-
-X-axis matches Experiment 1: n in {7,15,23,31,39,47,55,63}, t=(n-1)/2.
+For each of DPSS.Share, DPSS.Handoff and DPSS.Reconstruct, the number of
+cryptographic operations of one party per secret is multiplied by the
+measured time of each operation (evaluation/results/micro.csv). Both schemes
+are counted in the best case (f = 0) and in the worst case (f = t), for
+n in {7, 15, ..., 63} and t = (n-1)/2.
 
 Usage:
-    cd evaluation
-    python3 plot_op_cost_comparison.py
+    python3 evaluation/plot_op_cost_comparison.py
+
+Output: evaluation/figures/fig4_weighted_cost_comparison.pdf and a table of
+the plotted values on standard output.
 """
 
-import os, sys, csv
+import csv
+import os
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
@@ -86,7 +75,10 @@ plt.rcParams.update({
     'savefig.transparent': False,
 })
 
-FIGURES_DIR = 'figures'
+# Input and output directories, next to this script
+_HERE = os.path.dirname(os.path.abspath(__file__))
+RESULTS_DIR = os.path.join(_HERE, 'results')
+FIGURES_DIR = os.path.join(_HERE, 'figures')
 
 
 def ensure_dirs():
@@ -100,22 +92,18 @@ def save_fig(fig, basename):
 
 
 # ================================================================
-# Micro-benchmark latencies (us) — loaded dynamically from micro.csv
+# Measured time of every operation (microseconds)
 # ================================================================
-def _load_micro_csv(path='results/micro.csv'):
-    """Load micro.csv and build MICRO dict.
+def _load_micro_csv():
+    """Read micro.csv and return a dict: operation -> function of t.
 
-    CSV format:  operation, parameter, median_us
-    Parameter conventions:
-      - '-'      → constant (no t-dependence)
-      - 't=3'    → KZG ops measured at specific t values
-      - 'k=4'    → BLS_VerifyAgg measured at specific signer counts
-      - 'n=4'    → Lagrange ops measured at specific point counts (= t+1)
-
-    Returns dict: op_name → lambda(t) → median_us
-    For t-dependent ops, uses exact lookup from measured data.
-    For constant ops, returns the same value regardless of t.
+    The parameter column is '-' for an operation of constant cost, 't=..'
+    for the KZG operations, 'k=..' for the number of keys of BLS_VerifyAgg
+    and 'n=..' for the number of points of the Lagrange operations.
     """
+    path = os.path.join(RESULTS_DIR, 'micro.csv')
+    if not os.path.exists(path):
+        raise SystemExit(path + ' not found, run bench_micro first')
     raw = {}  # op_name -> {param_key: median_us}
     with open(path, newline='') as f:
         reader = csv.DictReader(f)
@@ -129,42 +117,34 @@ def _load_micro_csv(path='results/micro.csv'):
 
     micro = {}
 
-    # KZG ops that scale with t: exact lookup by t value
+    # KZG operations measured per threshold t
     for op in ['KZG_Commit', 'KZG_ProveDeg', 'KZG_Eval']:
-        # Build {t_int: value} lookup table
         table = {}
         for key, val in raw[op].items():
             if key.startswith('t='):
                 table[int(key[2:])] = val
         micro[op] = (lambda tbl: lambda t: tbl[t])(table)
 
-    # KZG verification ops: constant (independent of t)
+    # Operations of constant cost
     for op in ['KZG_VerifyEval', 'KZG_VerifyDeg']:
         micro[op] = (lambda v: lambda t: v)(raw[op]['-'])
 
-    # BLS ops: constant (no t-dependence)
     micro['BLS_Sign'] = (lambda v: lambda t: v)(raw['BLS_Sign']['-'])
     micro['BLS_Verify'] = (lambda v: lambda t: v)(raw['BLS_Verify']['-'])
 
-    # BLS_VerifyAgg: nearly constant regardless of signer count.
-    # Use the average of measured values as a constant approximation,
-    # since the dominant cost is a single pairing check and the
-    # public-key aggregation (G2 point additions) is negligible.
-    if 'BLS_VerifyAgg' in raw:
-        agg_vals = list(raw['BLS_VerifyAgg'].values())
-        avg_agg = sum(agg_vals) / len(agg_vals)
-        micro['BLS_VerifyAgg'] = (lambda v: lambda t: v)(avg_agg)
-    else:
-        # Fallback: approximate as BLS_Verify (single pairing check)
-        micro['BLS_VerifyAgg'] = micro['BLS_Verify']
+    # BLS_VerifyAgg is dominated by its pairing check and hardly depends on
+    # the number of keys, so the mean of the measured values is used.
+    agg_vals = list(raw['BLS_VerifyAgg'].values())
+    avg_agg = sum(agg_vals) / len(agg_vals)
+    micro['BLS_VerifyAgg'] = (lambda v: lambda t: v)(avg_agg)
 
-    # Lagrange ops: exact lookup by point count (= t+1)
+    # Lagrange operations measured per number of points
     for op in ['LagrangeInterp', 'LagrangeEvalZero']:
         table = {}
         for key, val in raw[op].items():
             if key.startswith('n='):
                 table[int(key[2:])] = val
-        # Caller passes t; Lagrange uses t+1 points
+        # Interpolation uses t+1 points
         micro[op] = (lambda tbl: lambda t: tbl[t + 1])(table)
 
     return micro
@@ -174,13 +154,13 @@ MICRO = _load_micro_csv()
 
 
 # ================================================================
-# Operation count formulas (per party per secret)
+# Operation counts of one party per secret
 # ================================================================
 
 # --- Ours: Share ---
-# Dealer verifies n individual ACKs (BLS_Verify),
-# Verifier checks 1 aggregated signature (BLS_VerifyAgg).
-def ours_share_opt(n, t):
+# The dealer verifies n acknowledgement signatures (BLS_Verify) and a party
+# verifies one aggregate signature (BLS_VerifyAgg).
+def ours_share_best(n, t):
     return {
         'KZG_VerifyEval': 1, 'KZG_VerifyDeg': 1,
         'BLS_Verify': n, 'BLS_VerifyAgg': 1,
@@ -196,9 +176,8 @@ def ours_share_worst(n, t):
         'BLS_Sign': 1, 'LagrangeInterp': 0, 'LagrangeEvalZero': 0,
     }
 
-# --- GKM22: Share ---
-# GKM22 does not use BLS signatures.
-def gkm22_share_opt(n, t):
+# --- FaB-DPSS: Share (no BLS signatures) ---
+def fab_share_best(n, t):
     return {
         'KZG_VerifyEval': 2*n + t - 1, 'KZG_VerifyDeg': 0,
         'BLS_Verify': 0, 'BLS_VerifyAgg': 0,
@@ -206,7 +185,7 @@ def gkm22_share_opt(n, t):
         'BLS_Sign': 0, 'LagrangeInterp': 2, 'LagrangeEvalZero': 0,
     }
 
-def gkm22_share_worst(n, t):
+def fab_share_worst(n, t):
     return {
         'KZG_VerifyEval': 5*n*t - 4*t**2 + 4*n - 2, 'KZG_VerifyDeg': 0,
         'BLS_Verify': 0, 'BLS_VerifyAgg': 0,
@@ -216,33 +195,50 @@ def gkm22_share_worst(n, t):
     }
 
 # --- Ours: Handoff ---
-# Each party acts as dealer for 2/a coupled sharings, verifying 2n ACKs each
-# → 4n/a BLS_Verify (individual ACK verification).
-# Each party acts as verifier for 2n/a coupled sharings, each with 2 agg sigs
-# → 4n/a BLS_VerifyAgg (aggregated signature verification).
-def ours_handoff_opt(n, t):
+# Per-party per-secret account (n' = n, t' = t, one batch of a = n - t
+# secrets). The count sums the work of one dealer, one receiving party in a
+# single committee role and the Refresh constructor, each divided by a where
+# the work is paid once per batch:
+#   dealer (one coupled sharing = two polynomials): 2 Commit, 2 ProveDeg,
+#     2n+1 Eval (n old shares, n new shares, the coupling witness W_0),
+#     2n BLS_Verify (n ACKs from P, n ACKs from P');
+#   receiver (one role): per dealer 2 VerifyDeg, 1 coupling VerifyEval,
+#     1 share VerifyEval, 1 BLS_Sign, and on the certificate 2 BLS_VerifyAgg
+#     (one aggregate per committee), i.e. 2n/a VerifyDeg, 2n/a VerifyEval,
+#     n/a BLS_Sign, 2n/a BLS_VerifyAgg; worst case adds the opened shares
+#     of up to 2t absent signers per dealer, 2nt/a VerifyEval;
+#   refresh: the constructor interpolates one candidate (LagrangeInterp)
+#     and opens the refreshed commitment at 0 (1 Eval), every party checks
+#     that opening (1 VerifyEval); worst case verifies every share (n).
+# A party holding both roles would add n/a share checks and n/a signatures;
+# this is omitted here and FaB-DPSS is counted under the same single-role
+# convention.
+def ours_handoff_best(n, t):
     a = float(n - t)
     return {
         'KZG_VerifyEval': 2*n/a + 1, 'KZG_VerifyDeg': 2*n/a,
-        'BLS_Verify': 4*n/a, 'BLS_VerifyAgg': 4*n/a,
+        'BLS_Verify': 2*n/a, 'BLS_VerifyAgg': 2*n/a,
         'KZG_Commit': 2/a, 'KZG_ProveDeg': 2/a,
-        'KZG_Eval': 2*n/a + 1, 'BLS_Sign': n/a,
-        'LagrangeInterp': 2, 'LagrangeEvalZero': 0,
+        'KZG_Eval': (2*n + 1)/a + 1, 'BLS_Sign': n/a,
+        # One candidate is interpolated and the remaining shares are checked
+        # against it (field operations only, counted in the interpolation).
+        'LagrangeInterp': 1, 'LagrangeEvalZero': 0,
     }
 
 def ours_handoff_worst(n, t):
     a = float(n - t)
     return {
         'KZG_VerifyEval': (2*n + 2*n*t)/a + 1 + n, 'KZG_VerifyDeg': 2*n/a,
-        'BLS_Verify': 4*n/a, 'BLS_VerifyAgg': 4*n/a,
+        'BLS_Verify': 2*n/a, 'BLS_VerifyAgg': 2*n/a,
+        # With 2t+1 or more shares the commitment comparison is skipped, so
+        # only the candidate interpolation precedes the per-share checks.
         'KZG_Commit': 2/a, 'KZG_ProveDeg': 2/a,
-        'KZG_Eval': 2*n/a + 1, 'BLS_Sign': n/a,
-        'LagrangeInterp': 1, 'LagrangeEvalZero': 0,
+        'KZG_Eval': (2*n + 1)/a + 1, 'BLS_Sign': n/a,
+        'LagrangeInterp': 2, 'LagrangeEvalZero': 0,
     }
 
-# --- GKM22: Handoff ---
-# GKM22 does not use BLS signatures.
-def gkm22_handoff_opt(n, t):
+# --- FaB-DPSS: Handoff ---
+def fab_handoff_best(n, t):
     a = float(n - t)
     return {
         'KZG_VerifyEval': (2*n + 2*t + 2)/a + 1 + (t + 1),
@@ -252,7 +248,7 @@ def gkm22_handoff_opt(n, t):
         'LagrangeInterp': 4/a + 1, 'LagrangeEvalZero': 0,
     }
 
-def gkm22_handoff_worst(n, t):
+def fab_handoff_worst(n, t):
     a = float(n - t)
     return {
         'KZG_VerifyEval': (10*n*t - 8*t**2 + 6*n)/a + 1 + n,
@@ -263,7 +259,7 @@ def gkm22_handoff_worst(n, t):
     }
 
 # --- Reconstruct ---
-def gkm22_recon_opt(n, t):
+def fab_recon_best(n, t):
     return {
         'KZG_VerifyEval': t + 1, 'KZG_VerifyDeg': 0,
         'BLS_Verify': 0, 'BLS_VerifyAgg': 0,
@@ -271,7 +267,7 @@ def gkm22_recon_opt(n, t):
         'BLS_Sign': 0, 'LagrangeInterp': 0, 'LagrangeEvalZero': 1,
     }
 
-def gkm22_recon_worst(n, t):
+def fab_recon_worst(n, t):
     return {
         'KZG_VerifyEval': n, 'KZG_VerifyDeg': 0,
         'BLS_Verify': 0, 'BLS_VerifyAgg': 0,
@@ -279,83 +275,37 @@ def gkm22_recon_worst(n, t):
         'BLS_Sign': 0, 'LagrangeInterp': 0, 'LagrangeEvalZero': 1,
     }
 
-def ours_recon_opt(n, t):
+def ours_recon_best(n, t):
+    # The candidate polynomial is interpolated in full: it is evaluated at
+    # every remaining index or committed to.
     return {
         'KZG_VerifyEval': 0, 'KZG_VerifyDeg': 0,
         'BLS_Verify': 0, 'BLS_VerifyAgg': 0,
         'KZG_Commit': 0, 'KZG_ProveDeg': 0, 'KZG_Eval': 0,
-        'BLS_Sign': 0, 'LagrangeInterp': 0, 'LagrangeEvalZero': 2,
+        'BLS_Sign': 0, 'LagrangeInterp': 1, 'LagrangeEvalZero': 0,
     }
 
 def ours_recon_worst(n, t):
+    # With 2t'+1 or more shares the commitment comparison is skipped, so
+    # only the candidate interpolation precedes the per-share checks.
     return {
         'KZG_VerifyEval': n, 'KZG_VerifyDeg': 0,
         'BLS_Verify': 0, 'BLS_VerifyAgg': 0,
         'KZG_Commit': 0, 'KZG_ProveDeg': 0, 'KZG_Eval': 0,
-        'BLS_Sign': 0, 'LagrangeInterp': 0, 'LagrangeEvalZero': 1,
+        'BLS_Sign': 0, 'LagrangeInterp': 1, 'LagrangeEvalZero': 1,
     }
 
 
 # ================================================================
-# Compute weighted cost
+# Estimated cost
 # ================================================================
 def weighted_cost_s(op_counts, t):
-    """Total weighted cost in seconds."""
+    """Sum of count times measured time, in seconds."""
     total = 0.0
     for op, cnt in op_counts.items():
         if cnt > 0:
             total += cnt * MICRO[op](t)
-    return total / 1e6  # μs → s
-
-
-# ================================================================
-# Operation categories (matching paper notation)
-# ================================================================
-CATEGORIES = [
-    {
-        'name': r'$\mathsf{VerifyEval}$ / $\mathsf{VerifyDeg}$ / $\mathsf{Verify}$ / $\mathsf{VerifyAgg}$ (Pairing)',
-        'ops': ['KZG_VerifyEval', 'KZG_VerifyDeg', 'BLS_Verify', 'BLS_VerifyAgg'],
-        'color': '#B8C8D8',    # muted grey-blue — large area, unobtrusive
-        'edge': '#8EA8C0',
-    },
-    {
-        'name': r'$\mathsf{Commit}$ / $\mathsf{ProveDeg}$ / $\mathsf{Eval}$ (MSM)',
-        'ops': ['KZG_Commit', 'KZG_ProveDeg', 'KZG_Eval'],
-        'color': '#E8A0A0',    # soft coral — warm, clearly distinct from grey-blue
-        'edge': '#C08080',
-    },
-    {
-        'name': r'$\mathsf{Sign}$',
-        'ops': ['BLS_Sign'],
-        'color': '#FFD700',    # bright gold — high saturation, small area accent
-        'edge': '#DAA520',
-    },
-    {
-        'name': r'$\mathsf{Lagrange.Interp}$',
-        'ops': ['LagrangeInterp'],
-        'color': '#8070C0',    # deep lavender — high saturation, small area accent
-        'edge': '#6050A0',
-    },
-    {
-        'name': r'$\mathsf{Lagrange.EvalZero}$',
-        'ops': ['LagrangeEvalZero'],
-        'color': '#A8D8C8',    # mint green — cool tone, small area
-        'edge': '#80B0A0',
-    },
-]
-
-
-def category_breakdown_s(op_counts, t):
-    """Compute weighted cost per category (seconds)."""
-    result = []
-    for cat in CATEGORIES:
-        total = 0.0
-        for op in cat['ops']:
-            cnt = op_counts.get(op, 0)
-            if cnt > 0:
-                total += cnt * MICRO[op](t) / 1e6  # μs → s
-        result.append(total)
-    return result
+    return total / 1e6  # us -> s
 
 
 # ================================================================
@@ -364,22 +314,22 @@ def category_breakdown_s(op_counts, t):
 N_VALUES = np.array([7, 15, 23, 31, 39, 47, 55, 63])
 T_VALUES = (N_VALUES - 1) // 2
 
-# Phase configurations
+# Bar order of every panel: FaB-DPSS and ours for f = 0, then for f = t
 PHASE_CONFIGS = [
     {
         'title': r'(a) DPSS.Share',
-        'funcs': [gkm22_share_opt, ours_share_opt,
-                  gkm22_share_worst, ours_share_worst],
+        'funcs': [fab_share_best, ours_share_best,
+                  fab_share_worst, ours_share_worst],
     },
     {
         'title': r'(b) DPSS.Handoff',
-        'funcs': [gkm22_handoff_opt, ours_handoff_opt,
-                  gkm22_handoff_worst, ours_handoff_worst],
+        'funcs': [fab_handoff_best, ours_handoff_best,
+                  fab_handoff_worst, ours_handoff_worst],
     },
     {
         'title': r'(c) DPSS.Reconstruct',
-        'funcs': [gkm22_recon_opt, ours_recon_opt,
-                  gkm22_recon_worst, ours_recon_worst],
+        'funcs': [fab_recon_best, ours_recon_best,
+                  fab_recon_worst, ours_recon_worst],
     },
 ]
 
@@ -388,7 +338,7 @@ PHASE_CONFIGS = [
 # Helper functions
 # ================================================================
 def _setup_log2_yaxis(ax, y_bot_exp, y_top_exp, step=2):
-    """Configure log2 y-axis with 2^k ticks, matching fig1 style."""
+    """Log2 y-axis with ticks 2^k for k in range(y_bot_exp, y_top_exp+1, step)."""
     ticks = [2.0**k for k in range(y_bot_exp, y_top_exp + 1, step)]
 
     def _fmt(val, pos):
@@ -410,7 +360,7 @@ def _setup_log2_yaxis(ax, y_bot_exp, y_top_exp, step=2):
 
 def _add_ratio_annotation(ax, x_left, x_right, val_left, val_right,
                           anno_color, fontsize=8.0):
-    """Add bracket + ratio annotation between two bars."""
+    """Bracket over two bars, labelled with the ratio left / right."""
     if val_left <= 0 or val_right <= 0:
         return
     ratio = val_left / val_right
@@ -439,16 +389,17 @@ def _add_ratio_annotation(ax, x_left, x_right, val_left, val_right,
 
 
 # ================================================================
-# Figure 4: total weighted cost bar chart (4 solid-colour bars, no stacking)
+# Figure 4
 # ================================================================
 
-# Four bars per n, color-coded by (scheme, path):
+# Four bars per committee size
 BAR_STYLES = [
-    {'label': r'GKM22 ($f=0$)', 'color': '#BDD0E0', 'edgecolor': '#7A9CB8', 'lw': 0.4, 'hatch': '///'},
+    {'label': r'FaB-DPSS ($f=0$)', 'color': '#BDD0E0', 'edgecolor': '#7A9CB8', 'lw': 0.4, 'hatch': '///'},
     {'label': r'Ours ($f=0$)',  'color': '#B4D4C8', 'edgecolor': 'none',    'lw': 0,   'hatch': ''},
-    {'label': r'GKM22 ($f=t$)', 'color': '#7A9CB8', 'edgecolor': '#4A6E8A', 'lw': 0.4, 'hatch': '///'},
+    {'label': r'FaB-DPSS ($f=t$)', 'color': '#7A9CB8', 'edgecolor': '#4A6E8A', 'lw': 0.4, 'hatch': '///'},
     {'label': r'Ours ($f=t$)',  'color': '#5FA68C', 'edgecolor': 'none',    'lw': 0,   'hatch': ''},
 ]
+# Pairs of bars annotated with their ratio, and the annotation colour
 RATIO_PAIRS = [
     (0, 1, '#3A6080'),
     (2, 3, '#1A5C44'),
@@ -456,12 +407,7 @@ RATIO_PAIRS = [
 
 
 def plot_fig4():
-    """
-    1×3 subplots: Share / Handoff / Reconstruct.
-    Each n group has 4 solid-color bars (no stacking):
-      [GKM22-Opt, Ours-Opt | small gap | GKM22-Worst, Ours-Worst]
-    Ratio annotations show GKM22/Ours speedup between paired bars.
-    """
+    """Three panels (Share, Handoff, Reconstruct), four bars per n."""
     fig, axes = plt.subplots(1, 3, figsize=(17.4, 4.2))
 
     bar_width = 0.18
@@ -474,8 +420,8 @@ def plot_fig4():
     ]
     n_configs = len(N_VALUES)
 
-    # Pre-compute totals for all phases and bar types
-    phase_totals = []   # list of 4 lists, each length n_configs
+    # Estimated cost of every bar
+    phase_totals = []
     for phase in PHASE_CONFIGS:
         totals_per_bar = []
         for func in phase['funcs']:
@@ -484,7 +430,7 @@ def plot_fig4():
             totals_per_bar.append(row)
         phase_totals.append(totals_per_bar)
 
-    # Global y-range: unified across all 3 subplots
+    # Common y-range of the three panels
     y_bot_exp = -20
     y_top_exp = 6
 
@@ -492,11 +438,10 @@ def plot_fig4():
         x_base = np.arange(n_configs, dtype=float)
         totals_per_bar = phase_totals[ax_idx]
 
-        # Draw bars
         for s_idx, style in enumerate(BAR_STYLES):
             x_pos = x_base + offsets[s_idx]
             vals = np.array(totals_per_bar[s_idx])
-            # Replace zeros with a tiny positive for log scale
+            # A zero cannot be drawn on a log scale
             vals_plot = np.where(vals > 0, vals, 1e-20)
             ax.bar(x_pos, vals_plot, bar_width * 0.90,
                    color=style['color'],
@@ -505,7 +450,6 @@ def plot_fig4():
                    hatch=style['hatch'],
                    zorder=3)
 
-        # Ratio annotations
         for num_idx, den_idx, anno_color in RATIO_PAIRS:
             for ci in range(n_configs):
                 _add_ratio_annotation(
@@ -531,8 +475,6 @@ def plot_fig4():
                        linewidth=0.8, hatch=s['hatch'], label=s['label'])
         for s in BAR_STYLES
     ]
-    # Place legend inside the 3rd subplot (Reconstruct) at upper-left,
-    # 2 rows: row1 = f=0 pair, row2 = f=t pair
     axes[2].legend(legend_handles, [s['label'] for s in BAR_STYLES],
                    loc='upper left', ncol=2,
                    fontsize=12, frameon=True, framealpha=0.92,
@@ -545,86 +487,53 @@ def plot_fig4():
 
 
 # ================================================================
-# Data table (console output)
+# Table of the plotted values
 # ================================================================
 def print_data_table():
-    print("\n" + "=" * 100)
-    print("Weighted cost of key cryptographic operations (s, per party per secret)")
-    print("=" * 100)
-
-    print("\n{:>4s} {:>3s} | {:^28s} | {:^28s} | {:^28s}".format(
-        'n', 't', '--- Share ---', '--- Handoff ---', '--- Recon ---'))
+    print("Estimated cost in seconds, one party per secret"
+          " (F = FaB-DPSS, O = ours)")
+    print("{:>4s} {:>3s} | {:^28s} | {:^28s} | {:^28s}".format(
+        'n', 't', 'Share', 'Handoff', 'Reconstruct'))
     print("{:>4s} {:>3s} | {:>6s} {:>6s} {:>6s} {:>6s} | {:>6s} {:>6s} {:>6s} {:>6s} | {:>6s} {:>6s} {:>6s} {:>6s}".format(
-        '', '', 'G-Opt', 'G-Wst', 'O-Opt', 'O-Wst',
-        'G-Opt', 'G-Wst', 'O-Opt', 'O-Wst',
-        'G-Opt', 'G-Wst', 'O-Opt', 'O-Wst'))
+        '', '', *(['F f=0', 'F f=t', 'O f=0', 'O f=t'] * 3)))
     print("-" * 100)
 
     for n, t in zip(N_VALUES, T_VALUES):
         vals = []
-        for func in [gkm22_share_opt, gkm22_share_worst,
-                      ours_share_opt, ours_share_worst,
-                      gkm22_handoff_opt, gkm22_handoff_worst,
-                      ours_handoff_opt, ours_handoff_worst,
-                      gkm22_recon_opt, gkm22_recon_worst,
-                      ours_recon_opt, ours_recon_worst]:
+        for func in [fab_share_best, fab_share_worst,
+                      ours_share_best, ours_share_worst,
+                      fab_handoff_best, fab_handoff_worst,
+                      ours_handoff_best, ours_handoff_worst,
+                      fab_recon_best, fab_recon_worst,
+                      ours_recon_best, ours_recon_worst]:
             vals.append(weighted_cost_s(func(n, t), t))
 
         print("{:>4d} {:>3d} | {:>6.4f} {:>6.3f} {:>6.4f} {:>6.4f} | {:>6.4f} {:>6.4f} {:>6.4f} {:>6.4f} | {:>6.5f} {:>6.4f} {:>8.6f} {:>6.4f}".format(
             n, t, *vals))
 
-    print("\n" + "=" * 60)
-    print("Ratio (GKM22 / Ours)")
-    print("=" * 60)
+    print("\nRatio FaB-DPSS / ours")
     print("{:>4s} {:>3s} | {:>10s} {:>10s} | {:>10s} {:>10s} | {:>10s} {:>10s}".format(
-        'n', 't', 'Sh-Opt', 'Sh-Wrst', 'HO-Opt', 'HO-Wrst', 'Rc-Opt', 'Rc-Wrst'))
+        'n', 't', 'Share f=0', 'Share f=t', 'Hand. f=0', 'Hand. f=t',
+        'Rec. f=0', 'Rec. f=t'))
     print("-" * 80)
 
+    pairs = [(fab_share_best, ours_share_best),
+             (fab_share_worst, ours_share_worst),
+             (fab_handoff_best, ours_handoff_best),
+             (fab_handoff_worst, ours_handoff_worst),
+             (fab_recon_best, ours_recon_best),
+             (fab_recon_worst, ours_recon_worst)]
     for n, t in zip(N_VALUES, T_VALUES):
-        s_g = weighted_cost_s(gkm22_share_opt(n, t), t)
-        s_o = weighted_cost_s(ours_share_opt(n, t), t)
-        sw_g = weighted_cost_s(gkm22_share_worst(n, t), t)
-        sw_o = weighted_cost_s(ours_share_worst(n, t), t)
-        h_g = weighted_cost_s(gkm22_handoff_opt(n, t), t)
-        h_o = weighted_cost_s(ours_handoff_opt(n, t), t)
-        hw_g = weighted_cost_s(gkm22_handoff_worst(n, t), t)
-        hw_o = weighted_cost_s(ours_handoff_worst(n, t), t)
-        r_g = weighted_cost_s(gkm22_recon_opt(n, t), t)
-        r_o = weighted_cost_s(ours_recon_opt(n, t), t)
-        rw_g = weighted_cost_s(gkm22_recon_worst(n, t), t)
-        rw_o = weighted_cost_s(ours_recon_worst(n, t), t)
-
-        sr = s_g/s_o if s_o > 0 else float('inf')
-        swr = sw_g/sw_o if sw_o > 0 else float('inf')
-        hr = h_g/h_o if h_o > 0 else float('inf')
-        hwr = hw_g/hw_o if hw_o > 0 else float('inf')
-        rr = r_g/r_o if r_o > 0 else float('inf')
-        rwr = rw_g/rw_o if rw_o > 0 else float('inf')
-
+        ratios = [weighted_cost_s(fab(n, t), t) / weighted_cost_s(ours(n, t), t)
+                  for fab, ours in pairs]
         print("{:>4d} {:>3d} | {:>9.2f}x {:>9.2f}x | {:>9.2f}x {:>9.2f}x | {:>9.2f}x {:>9.2f}x".format(
-            n, t, sr, swr, hr, hwr, rr, rwr))
+            n, t, *ratios))
 
 
-# ================================================================
-# Main
-# ================================================================
 def main():
     ensure_dirs()
-
-    print("=" * 60)
-    print("DPSS — Weighted Crypto Op Cost Comparison (Figure 4)")
-    print("  4 operation categories, stacked bars")
-    print("=" * 60)
-
-    print("\n[Fig4] Generating stacked bar chart...")
     plot_fig4()
-
     print_data_table()
-
-    print("\n" + "=" * 60)
-    print("Done! Figure saved to " + os.path.abspath(FIGURES_DIR))
-    print("  - fig4_weighted_cost_comparison.pdf")
-    print("=" * 60)
 
 
 if __name__ == '__main__':

@@ -1,40 +1,29 @@
-// evaluation/bench_micro.cpp
-// Experiment 4: Micro-benchmarks for underlying cryptographic primitives
+// Microbenchmarks of the cryptographic primitives
 //
-// Measures: G1/G2 scalar multiplication, pairing, KZG operations, BLS operations,
-//           Lagrange interpolation / evaluation at zero.
+// Group operations, KZG and BLS operations, and Lagrange interpolation. The
+// KZG operations whose cost depends on the degree (Commit, ProveDeg, Eval)
+// are measured for t in {3, 7, ..., 31}, the thresholds of n in {7, ..., 63}.
+// KZG verification takes a fixed number of pairings and is measured once.
 //
-// KZG operations that scale with t (Commit, ProveDeg, Eval) are measured
-// for ALL 8 threshold values t ∈ {3,7,11,15,19,23,27,31} corresponding
-// to n ∈ {7,15,23,31,39,47,55,63}.
-//
-// KZG verification operations (VerifyEval, VerifyDeg) are constant-time
-// (fixed number of pairings), so they are measured once.
-//
-// Lagrange operations are measured for all 8 point counts (t+1).
-//
-// Output: results/micro.csv
+// Output: evaluation/results/micro.csv      (medians in microseconds)
+//         evaluation/results/micro_raw.csv  (every sample)
 
-#include "kzg.h"
-#include "bls.h"
-#include "utils.h"
+#include "bench_common.h"
 #include <chrono>
-#include <iostream>
-#include <fstream>
-#include <iomanip>
-#include <vector>
-#include <algorithm>
 #include <functional>
+#include <iomanip>
+#include <iostream>
 
 using Clock = std::chrono::high_resolution_clock;
-using Ms    = std::chrono::duration<double, std::milli>;
 using Us    = std::chrono::duration<double, std::micro>;
 
-// ----------------------------------------------------------------
-// Benchmark helper: run fn REPS times, return median time in microseconds
-// ----------------------------------------------------------------
-double bench_us(std::function<void()> fn, size_t reps, size_t warmup = 50) {
-    // Warmup
+// Runs fn reps times after a warm-up and returns the median in microseconds.
+// The samples of the latest call stay in g_last_samples in execution order,
+// so that report() can write them to the raw CSV.
+static std::vector<double> g_last_samples;
+
+static double bench_us(const std::function<void()>& fn, size_t reps,
+                       size_t warmup = 50) {
     for (size_t i = 0; i < warmup; i++) fn();
 
     std::vector<double> times;
@@ -45,11 +34,8 @@ double bench_us(std::function<void()> fn, size_t reps, size_t warmup = 50) {
         auto t1 = Clock::now();
         times.push_back(Us(t1 - t0).count());
     }
-    std::sort(times.begin(), times.end());
-    size_t mid = times.size() / 2;
-    if (times.size() % 2 == 0)
-        return (times[mid - 1] + times[mid]) / 2.0;
-    return times[mid];
+    g_last_samples = times;
+    return median(times);
 }
 
 int main() {
@@ -57,42 +43,43 @@ int main() {
 
     const size_t REPS = 500;
 
-    // n values and corresponding t values
+    // Committee sizes; the threshold is t = (n-1)/2
     std::vector<size_t> n_values = {7, 15, 23, 31, 39, 47, 55, 63};
-    // t = (n-1)/2 → {3, 7, 11, 15, 19, 23, 27, 31}
 
-    // DPSS.Setup: KZG params for max degree
-    std::cout << "Setting up KZG params (D=64)..." << std::flush;
-    auto kzg_params = KZG_Setup(64);
-    std::cout << " done" << std::endl;
+    KZGPublicKey kzg_pk = KZG_Setup(64);
 
-    // Pre-generate test data
     G1 g1_base;
     G2 g2_base;
     Fr scalar = random_Fr();
-    mcl::bn::mapToG1(g1_base, 1);  // deterministic G1 point
-    g2_base = BLS_get_h();          // deterministic G2 point
+    mcl::bn::mapToG1(g1_base, 1);
+    g2_base = BLS_get_h();
 
-    // BLS test data
     auto bls_kp = BLS_KeyGen();
     std::string msg = "DPSS_bench_micro_test_message";
     G1 sig = BLS_Sign(bls_kp.sk, msg);
 
-    // Open CSV
-    std::ofstream csv("evaluation/results/micro.csv");
+    const std::string run_id = env_run_id();
+    std::ofstream csv = open_result("micro.csv");
     csv << "operation,parameter,median_us" << std::endl;
     csv << std::fixed << std::setprecision(2);
+    std::ofstream raw = open_result("micro_raw.csv");
+    raw << "run_id,operation,parameter,sample,us" << std::endl;
+    raw << std::fixed << std::setprecision(3);
 
-    std::cout << "\n=== Experiment 4: DPSS Micro-Benchmarks ===" << std::endl;
+    std::cout << "=== Microbenchmarks of the cryptographic primitives ===" << std::endl;
     std::cout << std::string(60, '-') << std::endl;
     std::cout << std::setw(30) << std::left << "Operation"
               << std::setw(12) << "Param"
-              << std::setw(15) << "Median (μs)"
+              << std::setw(15) << "Median (us)"
               << std::endl;
     std::cout << std::string(60, '-') << std::endl;
 
     auto report = [&](const std::string& name, const std::string& param, double us) {
         csv << name << "," << param << "," << us << std::endl;
+        for (size_t i = 0; i < g_last_samples.size(); i++)
+            raw << run_id << "," << name << "," << param << "," << i << ","
+                << g_last_samples[i] << "\n";
+        raw.flush();
         std::cout << std::setw(30) << std::left << name
                   << std::setw(12) << param
                   << std::fixed << std::setprecision(2)
@@ -100,9 +87,7 @@ int main() {
                   << std::endl;
     };
 
-    // ================================================================
-    // 1. Group operations (constant, independent of t)
-    // ================================================================
+    // --- Group operations ---
     {
         G1 r;
         double us = bench_us([&]() {
@@ -127,10 +112,7 @@ int main() {
         report("Pairing", "-", us);
     }
 
-    // ================================================================
-    // 2. KZG operations that scale with t
-    //    Measured for all 8 threshold values
-    // ================================================================
+    // --- KZG operations whose cost depends on the degree t ---
     Fr zeta = random_Fr();
 
     for (size_t n : n_values) {
@@ -139,64 +121,53 @@ int main() {
 
         Polynomial poly = random_polynomial(t);
 
-        // KZG_Commit
         {
             double us = bench_us([&]() {
-                KZG_Commit(kzg_params.pk, poly);
+                KZG_Commit(kzg_pk, poly);
             }, REPS);
             report("KZG_Commit", param, us);
         }
 
-        // KZG_ProveDeg
         {
             double us = bench_us([&]() {
-                KZG_ProveDeg(kzg_params.pk, poly, t);
+                KZG_ProveDeg(kzg_pk, poly, t);
             }, REPS);
             report("KZG_ProveDeg", param, us);
         }
 
-        // KZG_Eval
         {
             double us = bench_us([&]() {
-                KZG_Eval(kzg_params.pk, poly, zeta);
+                KZG_Eval(kzg_pk, poly, zeta);
             }, REPS);
             report("KZG_Eval", param, us);
         }
     }
 
-    // ================================================================
-    // 3. KZG verification operations (constant, independent of t)
-    //    Only involve a fixed number of pairings
-    // ================================================================
+    // --- KZG verification (fixed number of pairings) ---
     {
-        // Use t=15 (mid-range) for verification test data
         Polynomial poly_mid = random_polynomial(15);
-        G1 commit_mid = KZG_Commit(kzg_params.pk, poly_mid);
-        auto eval_mid = KZG_Eval(kzg_params.pk, poly_mid, zeta);
+        G1 commit_mid = KZG_Commit(kzg_pk, poly_mid);
+        auto eval_mid = KZG_Eval(kzg_pk, poly_mid, zeta);
         Fr eta_mid = eval_mid.first;
         G1 w_mid = eval_mid.second;
 
         double us = bench_us([&]() {
-            KZG_VerifyEval(kzg_params.pk, commit_mid, zeta, eta_mid, w_mid);
+            KZG_VerifyEval(kzg_pk, commit_mid, zeta, eta_mid, w_mid);
         }, REPS);
         report("KZG_VerifyEval", "-", us);
     }
     {
         Polynomial poly_mid = random_polynomial(15);
-        G1 commit_mid = KZG_Commit(kzg_params.pk, poly_mid);
-        G1 c_star_mid = KZG_ProveDeg(kzg_params.pk, poly_mid, 15);
+        G1 commit_mid = KZG_Commit(kzg_pk, poly_mid);
+        G1 c_star_mid = KZG_ProveDeg(kzg_pk, poly_mid, 15);
 
         double us = bench_us([&]() {
-            KZG_VerifyDeg(kzg_params.pk, commit_mid, c_star_mid, 15);
+            KZG_VerifyDeg(kzg_pk, commit_mid, c_star_mid, 15);
         }, REPS);
         report("KZG_VerifyDeg", "-", us);
     }
 
-    // ================================================================
-    // 4. BLS operations (constant, independent of t)
-    // ================================================================
-
-    // BLS_Sign (hash-to-G1 + scalar mul)
+    // --- BLS operations ---
     {
         double us = bench_us([&]() {
             BLS_Sign(bls_kp.sk, msg);
@@ -204,7 +175,6 @@ int main() {
         report("BLS_Sign", "-", us);
     }
 
-    // BLS_Verify (2 pairings)
     {
         double us = bench_us([&]() {
             BLS_Verify(bls_kp.pk, msg, sig);
@@ -212,7 +182,6 @@ int main() {
         report("BLS_Verify", "-", us);
     }
 
-    // BLS_GenPoP
     {
         double us = bench_us([&]() {
             BLS_GenPoP(bls_kp.sk, bls_kp.pk);
@@ -220,7 +189,6 @@ int main() {
         report("BLS_GenPoP", "-", us);
     }
 
-    // BLS_VerifyPoP
     {
         BLSPoP pop = BLS_GenPoP(bls_kp.sk, bls_kp.pk);
         double us = bench_us([&]() {
@@ -229,7 +197,6 @@ int main() {
         report("BLS_VerifyPoP", "-", us);
     }
 
-    // Hash-to-G1
     {
         double us = bench_us([&]() {
             BLS_H(msg);
@@ -237,15 +204,12 @@ int main() {
         report("Hash-to-G1", "-", us);
     }
 
-    // BLS_VerifyAgg — scales with number of public keys
-    // k = number of signers (public keys) in the aggregated signature.
-    // In the DPSS scheme, k = |C_set|, where n-t ≤ k ≤ n.
+    // BLS_VerifyAgg for k aggregated public keys
     {
         std::vector<size_t> agg_k_values = {4, 7, 10, 13};
         for (size_t k_agg : agg_k_values) {
             std::string param = "k=" + std::to_string(k_agg);
 
-            // Generate k_agg key pairs
             std::vector<BLSKeyPair> kps(k_agg);
             std::vector<G2> pks(k_agg);
             std::vector<G1> sigs(k_agg);
@@ -255,7 +219,6 @@ int main() {
                 sigs[i] = BLS_Sign(kps[i].sk, msg);
             }
 
-            // Aggregate signatures
             G1 agg_sig = BLS_Agg(sigs);
 
             double us = bench_us([&]() {
@@ -265,10 +228,7 @@ int main() {
         }
     }
 
-    // ================================================================
-    // 5. Lagrange operations — measured for all 8 point counts (t+1)
-    //    In DPSS, Lagrange interpolation uses t+1 points.
-    // ================================================================
+    // --- Lagrange interpolation from t+1 points ---
     for (size_t n : n_values) {
         size_t t = (n - 1) / 2;
         size_t num_points = t + 1;
@@ -280,7 +240,6 @@ int main() {
             ys[i] = random_Fr();
         }
 
-        // Lagrange interpolation
         {
             double us = bench_us([&]() {
                 lagrange_interpolate(xs, ys);
@@ -288,7 +247,6 @@ int main() {
             report("LagrangeInterp", param, us);
         }
 
-        // Lagrange eval at zero (optimized)
         {
             double us = bench_us([&]() {
                 lagrange_eval_at_zero(xs, ys);
@@ -297,8 +255,8 @@ int main() {
         }
     }
 
-    csv.close();
     std::cout << std::string(60, '-') << std::endl;
-    std::cout << "\nResults written to evaluation/results/micro.csv" << std::endl;
+    std::cout << "\nResults written to evaluation/results/micro.csv"
+              << " (raw samples: micro_raw.csv)" << std::endl;
     return 0;
 }

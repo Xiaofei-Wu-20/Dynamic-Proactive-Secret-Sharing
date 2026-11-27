@@ -1,258 +1,248 @@
-// evaluation/bench_scalability_n.cpp
-// Experiment 1: Scalability w.r.t. committee size n
+// Per-secret cost of the four DPSS algorithms for growing committee size n
 //
-// Parameters: n ∈ {7, 15, 23, 31, 39, 47, 55, 63}, t = (n-1)/2
-// m = n - t = (n+1)/2  (perfect amortization: exactly 1 batch round, zero waste)
-// Mode: Same (P = P', proactive refresh)
+// n in {7, 15, ..., 63}, t = (n-1)/2, P' = P, and m = n - t secrets, so that
+// one batch of coupled sharings serves exactly the m secrets of a Handoff.
 //
-// For each n: slots_per_batch = n - t = (n+1)/2 = m → exactly 1 batch round
-//   n=7:  t=3,  m=4,  slots=4,  rounds=1
-//   n=15: t=7,  m=8,  slots=8,  rounds=1
-//   n=23: t=11, m=12, slots=12, rounds=1
-//   n=31: t=15, m=16, slots=16, rounds=1
-//   n=39: t=19, m=20, slots=20, rounds=1
-//   n=47: t=23, m=24, slots=24, rounds=1
-//   n=55: t=27, m=28, slots=28, rounds=1
-//   n=63: t=31, m=32, slots=32, rounds=1
+// Normalisation. Every timed quantity is the wall-clock time of one complete
+// execution in which all n parties run as threads on one machine, so it
+// covers the computation of every protocol role. The summary CSV divides the
+// Share, Handoff and Reconstruct times and the three Handoff windows by the
+// number of secrets m. DPSS.Setup is a one-time total and is not divided.
+// The Handoff windows (Algorithms 2, 3 and 4) do not overlap; whatever the
+// Handoff total spends outside them (slot bookkeeping, merging dealer
+// outputs) is reported as other. Medians are taken per column, so the
+// medians of the parts need not add up to the median of the total.
 //
-// All timings are per-secret amortized (total / m).
+// Environment variables:
+//   DPSS_N_LIST             committee sizes, comma separated
+//   DPSS_REPS               recorded passes (default 20)
+//   DPSS_WARMUP             discarded warm-up passes (default 2)
+//   DPSS_COOLDOWN_S         idle seconds between passes (default 0)
+//   DPSS_CONFIG_COOLDOWN_S  idle seconds before every committee size (default 0)
+//   DPSS_SHUFFLE            1 = random order of the sizes inside every pass
+//   DPSS_SEED               seed of that order
+//   DPSS_RUN_ID             label written to the raw CSV
 //
-// Output: results/scalability_n.csv
+// Output: evaluation/results/scalability_n.csv      (per-secret medians)
+//         evaluation/results/scalability_n_raw.csv  (every sample, absolute ms)
 
-#include "dpss.h"
-#include "utils.h"
+#include "bench_common.h"
 #include <chrono>
-#include <iostream>
-#include <fstream>
 #include <iomanip>
-#include <vector>
-#include <algorithm>
-#include <numeric>
+#include <iostream>
+#include <map>
+#include <random>
+#include <thread>
 
 using Clock = std::chrono::high_resolution_clock;
 using Ms    = std::chrono::duration<double, std::milli>;
 
-using BatchStoreMap = std::unordered_map<size_t,
-    std::unordered_map<BatchKey,
-        std::vector<BatchSlot>,
-        BatchKeyHash>>;
-
-// ----------------------------------------------------------------
-// Helper: create parties and register them
-// ----------------------------------------------------------------
-struct BenchEnv {
-    PublicParams pp;
-    std::vector<Party> parties;
-
-    BenchEnv(size_t max_party_id, size_t D = 64) {
-        pp = DPSS::Setup(D);
-        for (size_t i = 1; i <= max_party_id; i++) {
-            Party p(i);
-            BLSPoP pop = BLS_GenPoP(p.bls_kp.sk, p.bls_kp.pk);
-            pp.registry.registerParty(i, p.bls_kp.pk, pop);
-            parties.push_back(p);
-        }
-    }
-};
-
-// ----------------------------------------------------------------
-// Helper: compute median of a vector
-// ----------------------------------------------------------------
-double median(std::vector<double>& v) {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    size_t mid = v.size() / 2;
-    if (v.size() % 2 == 0)
-        return (v[mid - 1] + v[mid]) / 2.0;
-    return v[mid];
-}
-
 int main() {
     mcl_init();
 
-    // Warmup: run a complete DPSS cycle (Setup + party registration +
-    // Share + Handoff + Reconstruct) to trigger ALL MCL internal lazy
-    // precomputation (pairing parameter tables, G1/G2 scalar-mul window
-    // tables, hash-to-curve constants, etc.).  Without this, the first
-    // BLS_GenPoP / pairing call in the n=7 benchmark would absorb the
-    // one-time initialization cost, inflating its Setup measurement.
-    // Each n value also has WARMUP=1 discarded round for cache warming.
+    // One complete untimed run, so that the one-time initialisation inside
+    // mcl and the cached constants of this library are not charged to the
+    // first measured configuration.
     {
-        auto wpp = DPSS::Setup(64);
-        std::vector<Party> wp;
-        for (size_t i = 1; i <= 7; i++) {
-            Party p(i);
-            BLSPoP pop = BLS_GenPoP(p.bls_kp.sk, p.bls_kp.pk);
-            wpp.registry.registerParty(i, p.bls_kp.pk, pop);
-            wp.push_back(p);
-        }
-        Committee wc;
-        for (size_t i = 1; i <= 7; i++) wc.ids.push_back(i);
-        wc.t = 3;
-        std::vector<Fr> ws(4);
-        for (auto& s : ws) s = random_Fr();
-        auto wsh = DPSS::Share(wpp, wp, wc, ws);
-        BatchStoreMap wbs;
-        auto wn = DPSS::Handoff(wpp, wc, wc, wsh, wp, wbs, nullptr);
-        auto wr = DPSS::Reconstruct(wpp, wc, wn);
-        (void)wr;
+        BenchEnv env(7);
+        Committee com;
+        for (size_t i = 1; i <= 7; i++) com.ids.push_back(i);
+        com.t = 3;
+        std::vector<Fr> secrets(4);
+        for (auto& s : secrets) s = random_Fr();
+        auto shares = DPSS::Share(env.pp, env.parties, com, secrets);
+        BatchStoreMap bs;
+        auto new_shares = DPSS::Handoff(env.pp, com, com, shares,
+                                        env.parties, bs);
+        DPSS::Reconstruct(env.pp, com, new_shares);
     }
 
-    // n values: m_values - 1, where m_values = {8,16,24,32,40,48,56,64}
-    // t = (n-1)/2, m = n - t = (n+1)/2  → perfect amortization (1 batch round)
-    std::vector<size_t> n_values = {7, 15, 23, 31, 39, 47, 55, 63};
+    std::vector<size_t> n_values =
+        env_list("DPSS_N_LIST", {7, 15, 23, 31, 39, 47, 55, 63});
 
-    // REPS per n value (fewer reps for larger n due to cost)
-    auto get_reps = [](size_t n) -> size_t {
-        if (n <= 15) return 5;
-        if (n <= 31) return 3;
-        return 3;  // n>=39: 3 reps for stable median
-    };
+    // The committee sizes are swept inside the pass loop. Nested the other
+    // way, n would grow monotonically with wall-clock time and any thermal
+    // drift over the run would turn into an n-dependent bias. The cool-down
+    // settings let every pass or configuration start from a comparable
+    // thermal state, and shuffling removes the fixed position of a size
+    // within a pass. Every sample, warm-up included, goes to the raw CSV
+    // together with its execution order.
+    const size_t REPS              = env_size("DPSS_REPS", 20);
+    const size_t WARMUP            = env_size("DPSS_WARMUP", 2);
+    const size_t COOLDOWN_S        = env_size("DPSS_COOLDOWN_S", 0);
+    const size_t CONFIG_COOLDOWN_S = env_size("DPSS_CONFIG_COOLDOWN_S", 0);
+    const bool   SHUFFLE           = env_size("DPSS_SHUFFLE", 0) != 0;
+    const size_t SEED              = env_size("DPSS_SEED", 20261111);
+    std::mt19937 rng(static_cast<unsigned>(SEED));
+    const std::string run_id = env_run_id();
+    const auto t_start = Clock::now();
 
-    const size_t WARMUP = 1;
-
-    // Open CSV output — all values are per-secret amortized
-    std::ofstream csv("evaluation/results/scalability_n.csv");
-    csv << "n,t,m,slots_per_batch,batch_rounds,"
+    // Per-secret medians; Setup is a one-time total
+    std::ofstream csv = open_result("scalability_n.csv");
+    csv << "n,t,m,"
         << "setup_ms,share_per_secret_ms,"
         << "handoff_per_secret_ms,reconstruct_per_secret_ms,"
-        << "coupled_sharing_per_secret_ms,batch_gen_per_secret_ms,refresh_per_secret_ms"
+        << "coupled_sharing_per_secret_ms,batch_gen_per_secret_ms,refresh_per_secret_ms,"
+        << "other_per_secret_ms,lambda_verifications"
         << std::endl;
     csv << std::fixed << std::setprecision(3);
 
-    std::cout << "=== Experiment 1: DPSS Per-Secret Scalability w.r.t. n ===" << std::endl;
-    std::cout << "m=(n+1)/2 per config, Same mode (P = P')" << std::endl;
-    std::cout << std::string(110, '-') << std::endl;
-    std::cout << std::setw(5) << "n"
-              << std::setw(5) << "t"
-              << std::setw(6) << "slots"
-              << std::setw(6) << "rnds"
-              << std::setw(5) << "rep"
-              << std::setw(12) << "Setup"
-              << std::setw(14) << "Share/m"
-              << std::setw(14) << "Handoff/m"
-              << std::setw(14) << "Recon/m"
-              << std::setw(12) << "CS/m"
-              << std::setw(12) << "BG/m"
-              << std::setw(12) << "Ref/m"
-              << std::endl;
-    std::cout << std::string(110, '-') << std::endl;
+    // One row per execution, absolute wall-clock in ms
+    std::ofstream raw = open_result("scalability_n_raw.csv");
+    raw << "run_id,pass,warmup,order,n,t,m,parties,"
+        << "setup_ms,share_ms,handoff_ms,reconstruct_ms,"
+        << "cs_ms,bg_ms,refresh_ms,other_ms,lambda_verifications,"
+        << "elapsed_s"
+        << std::endl;
+    raw << std::fixed << std::setprecision(3);
 
-    for (size_t n : n_values) {
-        size_t t = (n - 1) / 2;
-        size_t slots_per_batch = n - t;  // = (n+1)/2
-        size_t M = slots_per_batch;      // m = slots_per_batch → exactly 1 round
-        size_t batch_rounds = 1;
-        size_t reps = get_reps(n);
+    std::cout << "=== Per-secret cost of DPSS for growing n ===" << std::endl;
+    std::cout << "m = n - t secrets per configuration, P' = P" << std::endl;
+    std::cout << "passes: " << WARMUP << " warm-up + " << REPS
+              << " recorded, committee sizes interleaved within each pass"
+              << (SHUFFLE ? " in shuffled order (seed " + std::to_string(SEED) + ")"
+                          : " in ascending order")
+              << ", idle " << COOLDOWN_S << " s between passes and "
+              << CONFIG_COOLDOWN_S << " s before every configuration, run_id="
+              << run_id << std::endl;
 
-        // Same mode: only need n parties
-        size_t max_party_id = n;
+    std::map<size_t, std::vector<double>> v_setup, v_share, v_handoff,
+                                          v_recon, v_cs, v_bg, v_refresh,
+                                          v_other, v_lv;
+    size_t order = 0;
 
-        std::cout << "Setting up n=" << n << " (slots/batch=" << slots_per_batch
-                  << ", rounds=" << batch_rounds << ")..." << std::flush;
+    for (size_t rep = 0; rep < WARMUP + REPS; rep++) {
+        if (rep > 0 && COOLDOWN_S > 0)
+            std::this_thread::sleep_for(std::chrono::seconds(COOLDOWN_S));
+        std::cout << "\n--- pass " << (rep + 1) << "/" << (WARMUP + REPS)
+                  << (rep < WARMUP ? "  (warm-up, discarded)" : "")
+                  << " ---" << std::endl;
 
-        // DPSS.Setup timing
-        auto t0_setup = Clock::now();
-        BenchEnv env(max_party_id, 64);
-        auto t1_setup = Clock::now();
-        double setup_ms_val = Ms(t1_setup - t0_setup).count();
+        std::vector<size_t> pass_order = n_values;
+        if (SHUFFLE) std::shuffle(pass_order.begin(), pass_order.end(), rng);
 
-        std::cout << " done (" << std::fixed << std::setprecision(0)
-                  << setup_ms_val << " ms)" << std::endl;
+        for (size_t n : pass_order) {
+            if (CONFIG_COOLDOWN_S > 0)
+                std::this_thread::sleep_for(std::chrono::seconds(CONFIG_COOLDOWN_S));
+            size_t t = (n - 1) / 2;
+            size_t M = n - t;
 
-        // Committee: parties 1..n (Same mode: old = new)
-        Committee com;
-        for (size_t i = 1; i <= n; i++) com.ids.push_back(i);
-        com.t = t;
+            // --- DPSS.Setup ---
+            auto t0_setup = Clock::now();
+            BenchEnv env(n, 64);
+            auto t1_setup = Clock::now();
+            double setup_ms_val = Ms(t1_setup - t0_setup).count();
 
-        // Collect measurements (all per-secret)
-        std::vector<double> v_setup, v_share, v_handoff;
-        std::vector<double> v_recon, v_cs, v_bg, v_refresh;
+            Committee com;
+            for (size_t i = 1; i <= n; i++) com.ids.push_back(i);
+            com.t = t;
 
-        for (size_t rep = 0; rep < WARMUP + reps; rep++) {
-            // --- DPSS.Share (m secrets) ---
+            // --- DPSS.Share ---
             std::vector<Fr> secrets(M);
-            for (auto& s : secrets) s = random_Fr();
-
+            for (auto& sec : secrets) sec = random_Fr();
             auto t0_share = Clock::now();
             auto shares = DPSS::Share(env.pp, env.parties, com, secrets);
             auto t1_share = Clock::now();
             double share_ms_val = Ms(t1_share - t0_share).count();
 
-            // --- DPSS.Handoff (Same mode: P = P') ---
+            // --- DPSS.Handoff ---
             BatchStoreMap bs;
             HandoffTiming ht;
+            resetCoupledLambdaVerificationCount();
             auto t0_ho = Clock::now();
-            auto new_shares = DPSS::Handoff(
-                env.pp, com, com, shares,
-                env.parties, bs, &ht);
+            auto new_shares = DPSS::Handoff(env.pp, com, com, shares,
+                                            env.parties, bs, &ht);
             auto t1_ho = Clock::now();
             double ho_ms = Ms(t1_ho - t0_ho).count();
+            size_t lv = coupledLambdaVerificationCount();
+            double other_ms = ho_ms - ht.coupled_sharing_ms
+                            - ht.batch_gen_ms - ht.refresh_ms;
 
-            // --- DPSS.Reconstruct (all m secrets) ---
+            // --- DPSS.Reconstruct ---
             auto t0_recon = Clock::now();
             auto rr = DPSS::Reconstruct(env.pp, com, new_shares);
             auto t1_recon = Clock::now();
             double recon_ms_val = Ms(t1_recon - t0_recon).count();
 
-            // Verify correctness (spot check first and last)
-            if (!rr[0].success || !(rr[0].secret == secrets[0])) {
-                std::cerr << "ERROR: reconstruction failed at n=" << n
-                          << " rep=" << rep << " secret=0" << std::endl;
-                return 1;
+            // Correctness is checked only after every timing has been taken.
+            for (size_t ell = 0; ell < M; ell++) {
+                if (!rr[ell].success || !(rr[ell].secret == secrets[ell])) {
+                    std::cerr << "ERROR: reconstruction failed at n=" << n
+                              << " pass=" << (rep + 1) << " secret=" << ell
+                              << std::endl;
+                    return 1;
+                }
             }
-            if (M > 1 && (!rr[M-1].success || !(rr[M-1].secret == secrets[M-1]))) {
-                std::cerr << "ERROR: reconstruction failed at n=" << n
-                          << " rep=" << rep << " secret=" << (M-1) << std::endl;
+            // Every one of the n parties verifies every one of the n statements
+            if (lv != n * n) {
+                std::cerr << "ERROR: n=" << n << " performed " << lv
+                          << " statement verifications, expected " << n * n
+                          << std::endl;
                 return 1;
             }
 
-            // Skip warmup
+            raw << run_id << "," << (rep + 1) << "," << (rep < WARMUP ? 1 : 0)
+                << "," << (++order) << "," << n << "," << t << "," << M << "," << n << ","
+                << setup_ms_val << "," << share_ms_val << "," << ho_ms << ","
+                << recon_ms_val << "," << ht.coupled_sharing_ms << ","
+                << ht.batch_gen_ms << "," << ht.refresh_ms << "," << other_ms << ","
+                << lv << ","
+                << std::chrono::duration<double>(Clock::now() - t_start).count() << "\n";
+            raw.flush();
+
+            std::cout << std::fixed
+                      << "  n=" << std::setw(3) << n
+                      << "  Setup=" << std::setprecision(1) << std::setw(7) << setup_ms_val
+                      << "  Share/m=" << std::setprecision(2) << std::setw(8) << (share_ms_val / M)
+                      << "  Handoff/m=" << std::setw(9) << (ho_ms / M)
+                      << "  [CS/m=" << std::setw(8) << (ht.coupled_sharing_ms / M)
+                      << " BG/m=" << std::setw(8) << (ht.batch_gen_ms / M)
+                      << " Ref/m=" << std::setw(7) << (ht.refresh_ms / M)
+                      << " other/m=" << std::setw(6) << (other_ms / M) << "]"
+                      << "  Recon/m=" << std::setprecision(4) << std::setw(9) << (recon_ms_val / M)
+                      << "  verifs=" << lv
+                      << std::endl;
+
             if (rep < WARMUP) continue;
 
-            v_setup.push_back(setup_ms_val);
-            v_share.push_back(share_ms_val / M);
-            v_handoff.push_back(ho_ms / M);
-            v_recon.push_back(recon_ms_val / M);
-            v_cs.push_back(ht.coupled_sharing_ms / M);
-            v_bg.push_back(ht.batch_gen_ms / M);
-            v_refresh.push_back(ht.refresh_ms / M);
-
-            std::cout << std::fixed << std::setprecision(2)
-                      << std::setw(5) << n
-                      << std::setw(5) << t
-                      << std::setw(6) << slots_per_batch
-                      << std::setw(6) << batch_rounds
-                      << std::setw(5) << (rep - WARMUP + 1)
-                      << std::setw(12) << std::setprecision(1) << setup_ms_val
-                      << std::setw(14) << std::setprecision(2) << (share_ms_val / M)
-                      << std::setw(14) << (ho_ms / M)
-                      << std::setw(14) << std::setprecision(4) << (recon_ms_val / M)
-                      << std::setw(12) << std::setprecision(2) << (ht.coupled_sharing_ms / M)
-                      << std::setw(12) << (ht.batch_gen_ms / M)
-                      << std::setw(12) << (ht.refresh_ms / M)
-                      << std::endl;
+            v_setup[n].push_back(setup_ms_val);
+            v_share[n].push_back(share_ms_val / M);
+            v_handoff[n].push_back(ho_ms / M);
+            v_recon[n].push_back(recon_ms_val / M);
+            v_cs[n].push_back(ht.coupled_sharing_ms / M);
+            v_bg[n].push_back(ht.batch_gen_ms / M);
+            v_refresh[n].push_back(ht.refresh_ms / M);
+            v_other[n].push_back(other_ms / M);
+            v_lv[n].push_back(static_cast<double>(lv));
         }
-
-        // Write median to CSV
-        csv << n << "," << t << "," << (size_t)M << ","
-            << slots_per_batch << "," << batch_rounds << ","
-            << median(v_setup) << ","
-            << median(v_share) << ","
-            << median(v_handoff) << ","
-            << median(v_recon) << ","
-            << median(v_cs) << ","
-            << median(v_bg) << ","
-            << median(v_refresh)
-            << std::endl;
-
-        std::cout << "  -> median per-secret: DPSS.Share=" << std::setprecision(2) << median(v_share)
-                  << " DPSS.Handoff=" << median(v_handoff)
-                  << " DPSS.Reconstruct=" << std::setprecision(4) << median(v_recon)
-                  << std::endl << std::endl;
     }
 
-    csv.close();
-    std::cout << "\nResults written to evaluation/results/scalability_n.csv" << std::endl;
+    std::cout << "\n" << std::string(96, '-') << std::endl;
+    for (size_t n : n_values) {
+        size_t t = (n - 1) / 2;
+        size_t M = n - t;
+
+        csv << n << "," << t << "," << M << ","
+            << median(v_setup[n]) << ","
+            << median(v_share[n]) << ","
+            << median(v_handoff[n]) << ","
+            << median(v_recon[n]) << ","
+            << median(v_cs[n]) << ","
+            << median(v_bg[n]) << ","
+            << median(v_refresh[n]) << ","
+            << median(v_other[n]) << ","
+            << static_cast<size_t>(median(v_lv[n]))
+            << std::endl;
+
+        std::cout << std::fixed
+                  << "n=" << std::setw(3) << n
+                  << "  median per-secret: Share=" << std::setprecision(2) << std::setw(8) << median(v_share[n])
+                  << "  Handoff=" << std::setw(9) << median(v_handoff[n])
+                  << "  Reconstruct=" << std::setprecision(4) << std::setw(9) << median(v_recon[n])
+                  << std::endl;
+    }
+
+    std::cout << "\nResults written to evaluation/results/scalability_n.csv"
+              << " (raw samples: scalability_n_raw.csv)" << std::endl;
     return 0;
 }

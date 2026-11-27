@@ -1,18 +1,26 @@
-// vss.h
 #pragma once
 #include "party.h"
-#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
 
 // ----------------------------------------------------------------
-// Messages for VSS protocol (Algorithm 1)
+// Verifiable Secret Sharing (Algorithm 1)
 // ----------------------------------------------------------------
 
-// Lambda: public commitment info broadcast by dealer
+// Public statement of the dealer.
 struct VSSLambda {
+    // Instance tag: session identifier of the secret and dealer identity
+    size_t sid       = 0;
+    size_t dealer_id = 0;
     G1 C;      // KZG commitment
     G1 C_star; // degree proof
+    std::string tag() const {
+        return "VSS|sid=" + std::to_string(sid) + "|d=" + std::to_string(dealer_id);
+    }
     std::string to_string() const {
-        return "VSS_LAMBDA|" + C.getStr(16) + "|" + C_star.getStr(16);
+        return tag() + "|" + C.getStr(16) + "|" + C_star.getStr(16);
     }
 };
 
@@ -24,20 +32,18 @@ struct VSSDis {
 
 struct VSSAck {
     size_t party_id;
-    G1     sigma; // BLS partial signature on lambda
+    G1     sigma; // BLS signature on lambda
 };
 
 struct VSSFin {
     VSSLambda             lambda;
-    G1                    sigma;       // aggregated BLS sig
-    std::vector<size_t>   I;           // missing party ids
+    G1                    sigma;       // aggregated BLS signature
+    std::vector<size_t>   I;           // parties without ACK
     std::map<size_t, Fr>  open_shares; // f(j) for j in I
     std::map<size_t, G1>  open_witnesses; // w_j for j in I
 };
 
-// ----------------------------------------------------------------
-// VSS result stored by each party
-// ----------------------------------------------------------------
+// Output of a party.
 struct VSSResult {
     bool success = false;
     G1   C;       // commitment
@@ -45,28 +51,24 @@ struct VSSResult {
     G1   witness; // w_i
 };
 
-// ----------------------------------------------------------------
-// VSSDealer: runs dealer side of Algorithm 1
-// ----------------------------------------------------------------
+// Dealer side of Algorithm 1.
 class VSSDealer {
 public:
     VSSDealer(const KZGPublicKey& kzg_pk,
               const BLSRegistry& registry,
               const std::vector<size_t>& committee_ids,
-              size_t threshold);
+              size_t threshold,
+              size_t sid = 0,         // session identifier of the secret
+              size_t dealer_id = 0);  // identity of the dealer
 
-    // Step 1: generate DIS messages for all parties
+    // Round 1: DIS messages for all parties.
     std::map<size_t, VSSDis> distribute(const Polynomial& f);
 
-    // Step 2: receive ACK from party j
+    // Records the ACK if its signature is valid.
     void receiveAck(const VSSAck& ack);
 
-    // Step 3: build FIN message once enough ACKs collected
-    // Returns nullopt if not enough ACKs yet
+    // Round 3: FIN message, or nullopt with fewer than n-t valid ACKs.
     std::optional<VSSFin> buildFin();
-
-    // Access the polynomial (for testing)
-    const Polynomial& getPoly() const { return poly_; }
 
 private:
     const KZGPublicKey&        kzg_pk_;
@@ -74,17 +76,16 @@ private:
     std::vector<size_t>        committee_ids_;
     size_t                     n_;
     size_t                     t_;
+    size_t                     sid_, dealer_id_;
     Polynomial                 poly_;
     VSSLambda                  lambda_;
     std::map<size_t, Fr>       shares_;
     std::map<size_t, G1>       witnesses_;
-    std::map<size_t, G1>       valid_sigs_;  // id -> partial sig
+    std::map<size_t, G1>       valid_sigs_;  // id -> verified signature
     std::set<size_t>           ack_set_;
 };
 
-// ----------------------------------------------------------------
-// VSSParty: runs party side of Algorithm 1
-// ----------------------------------------------------------------
+// Party side of Algorithm 1.
 class VSSParty {
 public:
     VSSParty(const KZGPublicKey& kzg_pk,
@@ -94,10 +95,10 @@ public:
              const std::vector<size_t>& committee_ids,
              size_t threshold);
 
-    // Step 2: process DIS message, return ACK if valid
+    // Round 2: ACK for a valid DIS message.
     std::optional<VSSAck> processDis(const VSSDis& dis);
 
-    // Step 4: process FIN message, store share if valid
+    // Outputs the share if the FIN message is valid.
     VSSResult processFin(const VSSFin& fin);
 
 private:
@@ -108,6 +109,8 @@ private:
     std::vector<size_t>     committee_ids_;
     size_t                  n_;
     size_t                  t_;
-    std::map<std::string, VSSDis> cached_dis_; // commitment_str -> DIS (supports multi-dealer DKG)
+    // Per instance tag (sid, dealer): only the first DIS is processed, and the
+    // acknowledged statement is never overwritten
+    std::set<std::string>         seen_tags_;
+    std::map<std::string, VSSDis> cached_dis_; // instance tag -> acknowledged DIS
 };
-// ====== END OF FILE: vss.h ======

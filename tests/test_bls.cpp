@@ -1,4 +1,3 @@
-// tests/test_bls.cpp
 #include "bls.h"
 #include "utils.h"
 #include <cassert>
@@ -72,7 +71,7 @@ void test_bls_registry() {
 
     // Invalid PoP should fail
     BLSKeyPair kp2 = BLS_KeyGen();
-    BLSPoP     fake_pop = BLS_GenPoP(kp1.sk, kp1.pk); // wrong key for kp2
+    BLSPoP     fake_pop = BLS_GenPoP(kp1.sk, kp1.pk); // proof for another key
     assert(!reg.registerParty(2, kp2.pk, fake_pop));
     assert(!reg.isRegistered(2));
 
@@ -96,25 +95,19 @@ void test_bls_registry() {
 
 void test_bls_rogue_key_resistance() {
     std::cout << "[BLS] test_rogue_key_resistance ... ";
-    // Attempt rogue key attack: adversary sets pk_adv such that
-    // pk_honest * pk_adv = h^x for some known x
-    // This should fail PoP registration
+    // Rogue key pk_rogue = h^x * pk_honest^{-1}: the aggregate of pk_honest
+    // and pk_rogue is h^x for an x known to the adversary, who does not know
+    // the secret key of pk_rogue.
     BLSKeyPair honest = BLS_KeyGen();
-    BLSPoP honest_pop = BLS_GenPoP(honest.sk, honest.pk);
-
-    // Adversary tries to register without knowing sk for their claimed pk
     BLSKeyPair adv = BLS_KeyGen();
-    // Construct rogue pk: pk_rogue = h^x * pk_honest^{-1}
     Fr x = random_nonzero_Fr();
     G2 h = BLS_get_h();
     G2 hx; G2::mul(hx, h, x);
     G2 pk_honest_inv; G2::neg(pk_honest_inv, honest.pk);
     G2 pk_rogue; G2::add(pk_rogue, hx, pk_honest_inv);
 
-    // Adversary cannot produce valid PoP for pk_rogue without knowing sk_rogue
-    // They only know x and can compute H_pop(pk_rogue)^x / H_pop(pk_rogue)^{sk_honest}
-    // but that doesn't satisfy VerifyPoP(pk_rogue, proof)
-    // We verify: any PoP signed with adv.sk won't match pk_rogue
+    // A proof computed with a different secret key is rejected, so the
+    // rogue key cannot be registered.
     BLSPoP fake_pop = BLS_GenPoP(adv.sk, pk_rogue);
     assert(!BLS_VerifyPoP(pk_rogue, fake_pop));
 
@@ -134,4 +127,3 @@ int main() {
     std::cout << "[BLS] All tests passed.\n";
     return 0;
 }
-// ====== END OF FILE: tests/test_bls.cpp ======

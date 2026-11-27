@@ -1,20 +1,19 @@
-// batch_gen.h
 #pragma once
 #include "party.h"
 
 // ----------------------------------------------------------------
 // Batch Generation (Algorithm 3)
 //
-// Input:  n' raw coupled sharings from Algorithm 2
+// Input:  n' coupled sharings from Algorithm 2, one per dealer
 // Output: n'-t' uniformly random coupled sharings
 //
-// Applies Vandermonde matrix M in F^{(n'-t') x n'} locally.
-// Works on G1 elements (commitments/witnesses) via homomorphism.
+// Each party applies the Vandermonde matrix M in F^{(n'-t') x n'} locally to
+// its shares, and to the witnesses and commitments via their homomorphism.
 // ----------------------------------------------------------------
 
 struct BatchInput {
-    // Per-party storage after Algorithm 2
-    // indexed by dealer id (position in new_ids)
+    // Values held by one party, indexed by dealer position in the sorted
+    // new committee
     std::vector<Fr>  U;     // u^{(j)}_i for j=0..n'-1  (old side)
     std::vector<G1>  W;     // witnesses                 (old side)
     std::vector<G1>  C;     // commitments               (old side)
@@ -40,9 +39,9 @@ struct BatchOutput {
     size_t count; // = n' - t'
 };
 
-// Run batch generation for a party in old committee
+// Batch generation for a party of the old committee.
 BatchOutput BatchGen_Old(const BatchInput& input);
 
-// Run batch generation for a party in new committee
+// Batch generation for a party of the new committee. If input.C is given,
+// the old-side commitments C_r are derived as well.
 BatchOutput BatchGen_New(const BatchInput& input);
-// ====== END OF FILE: batch_gen.h ======

@@ -1,4 +1,3 @@
-// vss.cpp
 #include "vss.h"
 #include <stdexcept>
 #include <algorithm>
@@ -9,15 +8,20 @@
 VSSDealer::VSSDealer(const KZGPublicKey& kzg_pk,
                      const BLSRegistry& registry,
                      const std::vector<size_t>& committee_ids,
-                     size_t threshold)
+                     size_t threshold,
+                     size_t sid,
+                     size_t dealer_id)
     : kzg_pk_(kzg_pk), registry_(registry),
       committee_ids_(committee_ids),
-      n_(committee_ids.size()), t_(threshold) {}
+      n_(committee_ids.size()), t_(threshold),
+      sid_(sid), dealer_id_(dealer_id) {}
 
 std::map<size_t, VSSDis> VSSDealer::distribute(const Polynomial& f) {
     poly_ = f;
 
-    // Compute commitment and degree proof
+    // Instance tag, commitment and degree proof
+    lambda_.sid       = sid_;
+    lambda_.dealer_id = dealer_id_;
     lambda_.C      = KZG_Commit(kzg_pk_, poly_);
     lambda_.C_star = KZG_ProveDeg(kzg_pk_, poly_, t_);
 
@@ -56,13 +60,9 @@ std::optional<VSSFin> VSSDealer::buildFin() {
     VSSFin fin;
     fin.lambda = lambda_;
 
-    // Collect partial sigs from ack_set
     std::vector<G1> sigs;
-    std::vector<G2> pks;
-    for (size_t id : ack_set_) {
+    for (size_t id : ack_set_)
         sigs.push_back(valid_sigs_[id]);
-        pks.push_back(registry_.getPK(id));
-    }
     fin.sigma = BLS_Agg(sigs);
 
     // Missing set I = committee \ ack_set
@@ -91,6 +91,11 @@ VSSParty::VSSParty(const KZGPublicKey& kzg_pk,
       n_(committee_ids.size()), t_(threshold) {}
 
 std::optional<VSSAck> VSSParty::processDis(const VSSDis& dis) {
+    // Only the first DIS per instance (sid, dealer) is processed; a later
+    // statement for the same instance is neither acknowledged nor stored
+    const std::string tag = dis.lambda.tag();
+    if (!seen_tags_.insert(tag).second) return std::nullopt;
+
     // Verify degree proof
     if (!KZG_VerifyDeg(kzg_pk_, dis.lambda.C, dis.lambda.C_star, t_))
         return std::nullopt;
@@ -100,8 +105,8 @@ std::optional<VSSAck> VSSParty::processDis(const VSSDis& dis) {
     if (!KZG_VerifyEval(kzg_pk_, dis.lambda.C, zeta, dis.share, dis.witness))
         return std::nullopt;
 
-    // Cache DIS keyed by commitment string (supports multi-dealer DKG)
-    cached_dis_[dis.lambda.to_string()] = dis;
+    // Record the acknowledged statement under its instance tag
+    cached_dis_[tag] = dis;
 
     // Sign lambda
     VSSAck ack;
@@ -140,29 +145,30 @@ VSSResult VSSParty::processFin(const VSSFin& fin) {
             return result;
     }
 
-    // All checks passed - store share
-    result.success = true;
-    result.C = fin.lambda.C;
-
-    std::string key = fin.lambda.to_string();
+    // All checks passed - the share comes from the acknowledged state that
+    // matches the certificate, or from the certificate's open set
+    const std::string key = fin.lambda.tag();
 
     if (I_set.count(id_)) {
         // Our share was in the open set
         result.share   = fin.open_shares.at(id_);
         result.witness = fin.open_witnesses.at(id_);
     } else {
-        // We verified our share during processDis - look up by commitment key
+        // We acknowledged a statement of this instance during processDis; a
+        // valid certificate naming us as signer of another statement would be
+        // a forgery, so the match can only fail under a forgery
         auto it = cached_dis_.find(key);
-        if (it == cached_dis_.end()) return result;
+        if (it == cached_dis_.end() ||
+            it->second.lambda.to_string() != fin.lambda.to_string())
+            return result;
         result.share   = it->second.share;
         result.witness = it->second.witness;
     }
+    result.success = true;
+    result.C = fin.lambda.C;
 
-    // 11.7: Erase the cached DIS entry now that we have the final share.
-    // In DKG mode each dealer produces one entry; clearing it after a
-    // successful FIN prevents unbounded memory growth over many epochs.
+    // The acknowledged statement is no longer needed once the share is output.
     cached_dis_.erase(key);
 
     return result;
 }
-// ====== END OF FILE: vss.cpp ======

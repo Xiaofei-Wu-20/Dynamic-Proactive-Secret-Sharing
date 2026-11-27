@@ -1,4 +1,3 @@
-// tests/test_kzg.cpp
 #include "kzg.h"
 #include "utils.h"
 #include <cassert>
@@ -6,8 +5,7 @@
 
 void test_kzg_commit_eval() {
     std::cout << "[KZG] test_commit_eval ... ";
-    KZGParams params = KZG_Setup(16);
-    const KZGPublicKey& pk = params.pk;
+    KZGPublicKey pk = KZG_Setup(16);
 
     Polynomial f = random_polynomial(4);
     G1 C = KZG_Commit(pk, f);
@@ -26,8 +24,7 @@ void test_kzg_commit_eval() {
 
 void test_kzg_degree_proof() {
     std::cout << "[KZG] test_degree_proof ... ";
-    KZGParams params = KZG_Setup(16);
-    const KZGPublicKey& pk = params.pk;
+    KZGPublicKey pk = KZG_Setup(16);
 
     Polynomial f = random_polynomial(4);
     G1 C      = KZG_Commit(pk, f);
@@ -49,8 +46,7 @@ void test_kzg_degree_proof() {
 
 void test_kzg_homomorphism() {
     std::cout << "[KZG] test_homomorphism ... ";
-    KZGParams params = KZG_Setup(16);
-    const KZGPublicKey& pk = params.pk;
+    KZGPublicKey pk = KZG_Setup(16);
 
     Polynomial f1 = random_polynomial(4);
     Polynomial f2 = random_polynomial(4);
@@ -79,8 +75,7 @@ void test_kzg_homomorphism() {
 
 void test_kzg_coupling_witness() {
     std::cout << "[KZG] test_coupling_witness ... ";
-    KZGParams params = KZG_Setup(16);
-    const KZGPublicKey& pk = params.pk;
+    KZGPublicKey pk = KZG_Setup(16);
 
     // Two polys with same constant term
     Fr secret = random_Fr();
@@ -185,4 +180,3 @@ int main() {
     std::cout << "[KZG] All tests passed.\n";
     return 0;
 }
-// ====== END OF FILE: tests/test_kzg.cpp ======

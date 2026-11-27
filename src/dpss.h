@@ -1,4 +1,3 @@
-// dpss.h
 #pragma once
 #include "vss.h"
 #include "coupled_sharing.h"
@@ -7,68 +6,53 @@
 #include "reconstruct.h"
 
 // ----------------------------------------------------------------
-// Optional timing output for Handoff benchmarking
+// Optional timing output of Handoff
 //
-// All times are WALL-CLOCK times measured with multi-threaded
-// parallel execution. Each phase spawns threads for all parties
-// and measures the elapsed time from thread launch to join.
-// This reflects real-world parallel deployment latency.
+// Wall-clock times of one Handoff in which every party of P and P' runs as
+// a thread on one machine. Each window runs from the launch of its threads
+// to the last join, so launch, waiting and synchronisation costs are
+// included and the three windows do not overlap. Bookkeeping outside the
+// windows (slot handling, merging dealer outputs) is the difference between
+// the Handoff total and their sum.
 // ----------------------------------------------------------------
 struct HandoffTiming {
-    // Wall-clock time for each phase (with parallel party execution)
-    double coupled_sharing_ms = 0.0;  // Algorithm 2: wall-clock
-    double batch_gen_ms       = 0.0;  // Algorithm 3: wall-clock
-    double refresh_ms         = 0.0;  // Algorithm 4: wall-clock
-    size_t batch_gen_rounds   = 0;    // number of Batch Gen rounds
-
-    // Breakdown of Coupled Sharing (wall-clock per sub-phase)
-    double dealer_distribute_ms = 0.0;  // all dealers distribute in parallel
-    double dealer_buildfin_ms   = 0.0;  // dealer buildFin (sequential per dealer)
-    double process_dis_ms       = 0.0;  // all parties process DIS in parallel
-    double process_fin_ms       = 0.0;  // all parties process FIN in parallel
+    double coupled_sharing_ms = 0.0;  // Algorithm 2: all dealers
+    double batch_gen_ms       = 0.0;  // Algorithm 3: both committees
+    double refresh_ms         = 0.0;  // Algorithm 4: all m secrets
 };
 
-// ----------------------------------------------------------------
-// Top-level public parameters
-// ----------------------------------------------------------------
 struct PublicParams {
     KZGPublicKey kzg_pk;
     BLSRegistry  registry;
 };
 
-// ----------------------------------------------------------------
-// Committee descriptor
-// ----------------------------------------------------------------
 struct Committee {
-    std::vector<size_t> ids;    // party ids (1-indexed, used as eval points)
-    size_t              t;      // threshold
+    std::vector<size_t> ids;  // party ids, starting at 1; id i evaluates at x = i
+    size_t              t;    // threshold
     size_t n() const { return ids.size(); }
 };
 
 // ----------------------------------------------------------------
-// DPSS top-level interface
+// DPSS interface
 //
-// Multi-secret design: Share distributes m secrets in parallel,
-// Handoff refreshes up to n'-t' secrets per batch generation,
-// Reconstruct recovers m secrets.
+// All algorithms take m secrets. Shares are returned as one map per secret
+// from party id to the party's share data.
 // ----------------------------------------------------------------
 class DPSS {
 public:
-    // DPSS.Setup
+    // DPSS.Setup: KZG parameters for polynomials of degree at most D. Parties
+    // are registered in pp.registry by the caller.
     static PublicParams Setup(size_t D);
 
-    // DPSS.Share — distribute m secrets to committee P_0
-    // A dealer D holds secrets and runs m independent VSS instances.
-    // Returns: vector of m share-maps (one per secret), indexed by party id.
-    // secrets: the m secrets to share (input)
+    // DPSS.Share: a dealer shares the given secrets among the committee with
+    // one instance of Algorithm 1 per secret.
     static std::vector<std::map<size_t, ShareData>> Share(
         const PublicParams& pp,
         const std::vector<Party>& parties,
         const Committee& committee,
         const std::vector<Fr>& secrets);
 
-    // DPSS.Share — dealer samples m random secrets
-    // secrets_out receives the actual secret values
+    // DPSS.Share with m random secrets, returned in secrets_out.
     static std::vector<std::map<size_t, ShareData>> Share(
         const PublicParams& pp,
         const std::vector<Party>& parties,
@@ -76,31 +60,25 @@ public:
         size_t m,
         std::vector<Fr>& secrets_out);
 
-    // DPSS.Handoff — batch refresh m secrets from old to new committee
-    // old_shares_batch: vector of m share-maps (one per secret)
-    // Returns: vector of m new share-maps for new committee
-    // Batch generation produces n'-t' slots; if m > n'-t', multiple
-    // rounds of Algorithm 2+3 are executed automatically.
+    // DPSS.Handoff: transfers m secrets from the old to the new committee.
+    // One run of Algorithms 2 and 3 yields n'-t' coupled sharings; further
+    // batches are generated while m exceeds the available ones. Unused
+    // sharings stay in batch_stores. The epoch index e of the new committee,
+    // the batch index and the dealer index tag every coupled-sharing
+    // statement.
     static std::vector<std::map<size_t, ShareData>> Handoff(
         const PublicParams& pp,
         const Committee& old_committee,
         const Committee& new_committee,
         const std::vector<std::map<size_t, ShareData>>& old_shares_batch,
         const std::vector<Party>& all_parties,
-        // batch store per party (modified in place)
-        std::unordered_map<size_t,
-            std::unordered_map<BatchKey,
-                std::vector<BatchSlot>,
-                BatchKeyHash>>& batch_stores,
-        // optional timing output for benchmarking
-        HandoffTiming* timing = nullptr);
+        BatchStoreMap& batch_stores,
+        HandoffTiming* timing = nullptr,
+        size_t epoch = 0);
 
-    // DPSS.Reconstruct — recover m secrets
-    // shares_batch: vector of m share-maps
-    // Returns: vector of m ReconResults
+    // DPSS.Reconstruct: recovers m secrets from the committee's shares.
     static std::vector<ReconResult> Reconstruct(
         const PublicParams& pp,
         const Committee& committee,
         const std::vector<std::map<size_t, ShareData>>& shares_batch);
 };
-// ====== END OF FILE: dpss.h ======

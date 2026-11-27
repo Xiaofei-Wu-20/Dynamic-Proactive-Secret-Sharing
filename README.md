@@ -1,99 +1,126 @@
-# DPSS: Dynamic Proactive Secret Sharing
+# Dynamic Proactive Secret Sharing
 
-Reference implementation for the paper submitted to IEEE TIFS.
+C++ implementation of the DPSS construction of the paper *Efficient Synchronous Dynamic Proactive Secret Sharing with Reduced Round Complexity*.
 
----
-
-## Overview
-
-**DPSS** Dynamic Proactive Secret Sharing (DPSS) is a cryptographic primitive that allows a set of parties holding a shared secret to transfer it to a potentially different committee across epochs, refreshing the secret shares while keeping the secret itself unchanged.
-
-This implementation provides four protocol phases:
+Dynamic proactive secret sharing lets a committee that holds a shared secret hand it over to a possibly different committee in every epoch. The shares are refreshed and the secret stays unchanged.
 
 | Phase | Description |
 |-------|-------------|
-| **DPSS.Setup** | KZG structured reference string generation; each party generates a BLS key pair with Proof-of-Possession and registers with the public registry |
-| **DPSS.Share** | Verifiable Secret Sharing (VSS) for *m* secrets in parallel |
-| **DPSS.Handoff** | Batch proactive refresh transferring *m* secrets from old to new committee |
-| **DPSS.Reconstruct** | Threshold reconstruction of *m* secrets |
+| `DPSS.Setup` | Generates the KZG parameters. Every party generates a BLS key pair with a proof of possession and registers its public key. |
+| `DPSS.Share` | A dealer shares *m* secrets among the committee with verifiable secret sharing. |
+| `DPSS.Handoff` | Transfers *m* secrets from the old committee to the new committee. |
+| `DPSS.Reconstruct` | Recovers *m* secrets from the shares of the committee. |
 
----
+## Repository layout
+
+| Path | Content |
+|------|---------|
+| `src/dpss.h`, `src/dpss.cpp` | The four DPSS algorithms |
+| `src/vss.*` | Verifiable Secret Sharing (Algorithm 1) |
+| `src/coupled_sharing.*` | Verifiable Coupled Sharing (Algorithm 2) |
+| `src/batch_gen.*` | Batch Generation (Algorithm 3) |
+| `src/refresh.*` | Refresh (Algorithm 4) |
+| `src/reconstruct.*` | Reconstruction (Algorithm 5) |
+| `src/kzg.*` | KZG polynomial commitment with degree check |
+| `src/bls.*` | BLS multi-signature with proof of possession |
+| `src/party.h`, `src/utils.*` | Party state, field and polynomial helpers |
+| `tests/` | Unit and end-to-end tests |
+| `evaluation/` | Benchmark programs and plotting scripts |
+| `mcl/` | Copy of the [mcl](https://github.com/herumi/mcl) pairing library, version 3.03 |
+
+The implementation uses the BLS12-381 curve and SHA-256.
 
 ## Dependencies
 
 | Dependency | Notes |
 |------------|-------|
-| CMake ≥ 3.16 | Build system |
-| C++17 compiler | GCC ≥ 9 or Clang ≥ 10 |
-| GMP | Multi-precision arithmetic |
-| Python 3 + matplotlib, numpy, pandas | Plotting scripts only |
+| CMake 3.16 or later | Build system |
+| C++17 compiler | GCC 9 or later, Clang 10 or later |
+| GMP with C++ bindings | Required by mcl |
+| Python 3 with matplotlib, numpy, pandas | Plotting scripts only |
 
-**macOS (Homebrew):**
+macOS (Homebrew):
+
 ```bash
 brew install cmake gmp
 pip3 install matplotlib numpy pandas
 ```
 
-**Ubuntu/Debian:**
+Ubuntu or Debian:
+
 ```bash
-sudo apt-get install cmake libgmp-dev build-essential
+sudo apt-get install build-essential cmake libgmp-dev
 pip3 install matplotlib numpy pandas
 ```
 
----
-
-## Building
+## Build and test
 
 ```bash
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . --parallel
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+(cd build && ctest --output-on-failure)
 ```
 
-Run unit tests:
+## Benchmarks
+
+All parties run as threads of one process and exchange messages through shared memory, so the measurements contain no network latency. Every benchmark writes its CSV files to `evaluation/results/`.
+
+| Program | Measures | Output |
+|---------|----------|--------|
+| `build/bench_scalability_n` | Per-secret time of the four DPSS algorithms, and of Algorithms 2 to 4 inside `DPSS.Handoff`, for growing committee size *n* | `scalability_n.csv`, `scalability_n_raw.csv` |
+| `build/bench_dynamic` | `DPSS.Handoff` for *m* = 1..8 secrets when the new committee is the old one (Same), overlaps with it (Sliding) or is disjoint from it (Disjoint) | `residue_class.csv`, `residue_class_raw.csv` |
+| `build/bench_micro` | Single cryptographic operations | `micro.csv`, `micro_raw.csv` |
+
+The first file of each pair holds the medians and the second one every sample.
+
+`bench_scalability_n` and `bench_dynamic` discard 2 warm-up passes and report the medians of 20 recorded passes. The following environment variables adjust them.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `DPSS_REPS` | 20 | Number of recorded passes |
+| `DPSS_WARMUP` | 2 | Number of discarded warm-up passes |
+| `DPSS_N_LIST` | `7,15,23,31,39,47,55,63` | Committee sizes (`bench_scalability_n` only) |
+| `DPSS_CONFIG_COOLDOWN_S` | 0 | Idle seconds before every timed configuration |
+| `DPSS_COOLDOWN_S` | 0 | Idle seconds between passes |
+| `DPSS_SHUFFLE` | 0 | Set to 1 to shuffle the configuration order inside every pass |
+| `DPSS_SEED` | 20261111 | Seed of the shuffle |
+| `DPSS_RUN_ID` | `unset` | Tag written to every row of the raw CSV files |
+
+The measurements reported in the paper idle before every timed configuration and shuffle the configuration order:
+
 ```bash
-cd build && ctest --output-on-failure
-```
-
----
-
-## Reproducing Results
-
-All benchmarks must be run from the **repository root**.  
-Pre-computed CSVs are already in `evaluation/results/` — you can skip to figure generation.
-
-```bash
-# Experiment 1: scalability w.r.t. committee size n
-./build/bench_scalability_n
-# -> evaluation/results/scalability_n.csv
-
-# Experiment 2: batch amortisation w.r.t. number of secrets m
-./build/bench_scalability_m
-# -> evaluation/results/scalability_m.csv
-
-# Experiment 3: residue-class analysis
-./build/bench_dynamic
-# -> evaluation/results/residue_class.csv
-
-# Experiment 4: micro-benchmarks
+DPSS_CONFIG_COOLDOWN_S=15 DPSS_SHUFFLE=1 ./build/bench_scalability_n
+DPSS_CONFIG_COOLDOWN_S=5  DPSS_SHUFFLE=1 ./build/bench_dynamic
 ./build/bench_micro
-# -> evaluation/results/micro.csv
 ```
 
-### Generating Figures
+A short trial run on small committees:
 
 ```bash
-cd evaluation
-
-# Figures 1, 2, 3 and micro-benchmark table
-python3 plot_results.py
-# -> figures/fig1_phases_vs_n.pdf
-# -> figures/fig2_handoff_breakdown.pdf
-# -> figures/fig3_residue_class.pdf
-# -> figures/table_micro.pdf
-
-# Figure 4: weighted operation-cost comparison
-python3 plot_op_cost_comparison.py
-# -> figures/fig4_weighted_cost_comparison.pdf
+DPSS_REPS=3 DPSS_WARMUP=1 DPSS_N_LIST=7,15 ./build/bench_scalability_n
 ```
 
+## Figures
+
+The plotting scripts read the CSV files of the three benchmarks and write PDF files to `evaluation/figures/`.
+
+```bash
+python3 evaluation/plot_results.py
+python3 evaluation/plot_op_cost_comparison.py
+```
+
+| File | Content |
+|------|---------|
+| `fig1_phases_vs_n.pdf` | Per-secret time of the four DPSS algorithms against *n* |
+| `fig2_handoff_breakdown.pdf` | Per-secret time of Algorithms 2 to 4 inside `DPSS.Handoff` against *n* |
+| `fig3_residue_class.pdf` | Time of `DPSS.Handoff` against *m* for Same, Sliding and Disjoint |
+| `table_micro.pdf` | Table of the microbenchmark results |
+| `fig4_weighted_cost_comparison.pdf` | Estimated cost of our scheme and of FaB-DPSS, obtained from operation counts and the microbenchmark results |
+
+## Scope
+
+This code is a research prototype for the evaluation in the paper and has not been audited. `DPSS.Setup` samples the KZG trapdoor locally, whereas a deployment would take the parameters from a setup ceremony. There is no network layer.
+
+## License
+
+The code outside `mcl/` is released under the MIT License, see `LICENSE`. The directory `mcl/` contains the mcl library by MITSUNARI Shigeo, distributed under the license in `mcl/COPYRIGHT`.

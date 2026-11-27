@@ -1,57 +1,29 @@
-// evaluation/bench_dynamic.cpp
-// Experiment 3: DPSS.Handoff cost across residue classes (m mod 8)
+// Cost of DPSS.Handoff for m = 1..8 secrets and three committee changes
 //
-// Fixed: n=n'=15, t=t'=7, n'-t'=8 slots per batch
-// m values: 1,2,3,4,5,6,7,8 (all residue classes mod 8)
-// Three modes: Same / Sliding / Disjoint
-// Single epoch per (m, mode) combination
+// n = n' = 15 and t = t' = 7, so one batch of coupled sharings provides
+// n' - t' = 8 slots and every m in 1..8 is served by a single batch. The new
+// committee is the old one (Same), shifted by seven parties (Sliding) or
+// disjoint from it (Disjoint).
 //
-// This experiment reveals how the number of wasted batch slots
-// (8 - m mod 8) affects DPSS.Handoff cost across different
-// committee transition modes.
+// Environment variables: DPSS_REPS, DPSS_WARMUP, DPSS_COOLDOWN_S,
+// DPSS_CONFIG_COOLDOWN_S, DPSS_SHUFFLE, DPSS_SEED and DPSS_RUN_ID, with the
+// meaning given in bench_scalability_n.cpp. Shuffling applies to the order
+// of the values of m inside a pass.
 //
-// Output: results/residue_class.csv
+// Output: evaluation/results/residue_class.csv      (medians)
+//         evaluation/results/residue_class_raw.csv  (every sample)
 
-#include "dpss.h"
-#include "utils.h"
+#include "bench_common.h"
 #include <chrono>
-#include <iostream>
-#include <fstream>
 #include <iomanip>
-#include <vector>
-#include <algorithm>
+#include <iostream>
+#include <map>
+#include <random>
+#include <set>
+#include <thread>
 
 using Clock = std::chrono::high_resolution_clock;
 using Ms    = std::chrono::duration<double, std::milli>;
-
-using BatchStoreMap = std::unordered_map<size_t,
-    std::unordered_map<BatchKey,
-        std::vector<BatchSlot>,
-        BatchKeyHash>>;
-
-struct BenchEnv {
-    PublicParams pp;
-    std::vector<Party> parties;
-
-    BenchEnv(size_t max_party_id, size_t D = 64) {
-        pp = DPSS::Setup(D);
-        for (size_t i = 1; i <= max_party_id; i++) {
-            Party p(i);
-            BLSPoP pop = BLS_GenPoP(p.bls_kp.sk, p.bls_kp.pk);
-            pp.registry.registerParty(i, p.bls_kp.pk, pop);
-            parties.push_back(p);
-        }
-    }
-};
-
-double median(std::vector<double>& v) {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    size_t mid = v.size() / 2;
-    if (v.size() % 2 == 0)
-        return (v[mid - 1] + v[mid]) / 2.0;
-    return v[mid];
-}
 
 int main() {
     mcl_init();
@@ -59,33 +31,33 @@ int main() {
     const size_t N = 15;
     const size_t T = 7;
 
-    // All residue classes mod 8: m ∈ {1,2,3,4,5,6,7,8}
-    // m=8 → 0 wasted slots (1 round, 8/8 used)
-    // m=1 → 7 wasted slots (1 round, 1/8 used)
-    // m=7 → 1 wasted slot  (1 round, 7/8 used)
     std::vector<size_t> m_values = {1, 2, 3, 4, 5, 6, 7, 8};
 
-    const size_t REPS = 3;
+    // The three Handoffs of a value of m are timed back to back and checked
+    // afterwards, so that no verification work sits between the timed
+    // regions, and the committee change that runs first rotates with the
+    // pass index. Every sample, warm-up included, goes to the raw CSV.
+    const size_t WARMUP            = env_size("DPSS_WARMUP", 2);
+    const size_t REPS              = env_size("DPSS_REPS", 20);
+    const size_t COOLDOWN_S        = env_size("DPSS_COOLDOWN_S", 0);
+    const size_t CONFIG_COOLDOWN_S = env_size("DPSS_CONFIG_COOLDOWN_S", 0);
+    const bool   SHUFFLE           = env_size("DPSS_SHUFFLE", 0) != 0;
+    const size_t SEED              = env_size("DPSS_SEED", 20261111);
+    std::mt19937 rng(static_cast<unsigned>(SEED));
+    const std::string run_id = env_run_id();
+    const auto t_start = Clock::now();
 
-    // Need enough parties for all modes
-    // Disjoint: 2*N, Sliding: N + N/2 + N = ~2.5*N
-    const size_t MAX_PARTY = 3 * N;
+    // The three new committees together use the parties 1..2N
+    BenchEnv env(2 * N, 64);
 
-    std::cout << "Setting up environment (max_party=" << MAX_PARTY << ")..."
-              << std::flush;
-    BenchEnv env(MAX_PARTY, 64);
-    std::cout << " done" << std::endl;
-
-    // Define committees
     // Old committee: parties 1..N
     Committee old_com;
     for (size_t i = 1; i <= N; i++) old_com.ids.push_back(i);
     old_com.t = T;
 
-    // Same committee
     Committee new_com_same = old_com;
 
-    // Sliding committee: shift by N/2 (~50% overlap)
+    // Sliding committee: parties 1+N/2 .. N+N/2
     Committee new_com_sliding;
     size_t shift = N / 2;
     for (size_t i = 0; i < N; i++)
@@ -97,15 +69,28 @@ int main() {
     for (size_t i = N + 1; i <= 2 * N; i++) new_com_disjoint.ids.push_back(i);
     new_com_disjoint.t = T;
 
-    // Open CSV
-    std::ofstream csv("evaluation/results/residue_class.csv");
+    std::ofstream csv = open_result("residue_class.csv");
     csv << "m,residue,same_ms,sliding_ms,disjoint_ms,"
         << "same_per_secret_ms,sliding_per_secret_ms,disjoint_per_secret_ms"
         << std::endl;
     csv << std::fixed << std::setprecision(3);
 
-    std::cout << "\n=== Experiment 3: DPSS.Handoff Cost by Residue Class (m mod 8) ===" << std::endl;
-    std::cout << "n=" << N << ", t=" << T << ", n'-t'=8, single epoch" << std::endl;
+    // One row per timed Handoff, in execution order
+    std::ofstream raw = open_result("residue_class_raw.csv");
+    raw << "run_id,pass,warmup,order,m,mode,n_old,n_new,parties_union,"
+        << "handoff_ms,lambda_verifications,elapsed_s" << std::endl;
+    raw << std::fixed << std::setprecision(3);
+    size_t order = 0;
+
+    std::cout << "=== DPSS.Handoff for m = 1..8 and three committee changes ===" << std::endl;
+    std::cout << "n=" << N << ", t=" << T << ", 8 slots per batch" << std::endl;
+    std::cout << "passes: " << WARMUP << " warm-up + " << REPS
+              << " recorded, values of m "
+              << (SHUFFLE ? "in shuffled order (seed " + std::to_string(SEED) + ")"
+                          : "in ascending order")
+              << ", idle " << COOLDOWN_S << " s between passes and "
+              << CONFIG_COOLDOWN_S << " s before every value of m, run_id="
+              << run_id << std::endl;
     std::cout << std::string(100, '-') << std::endl;
     std::cout << std::setw(5) << "m"
               << std::setw(8) << "m%8"
@@ -118,94 +103,109 @@ int main() {
               << std::endl;
     std::cout << std::string(100, '-') << std::endl;
 
-    for (size_t m : m_values) {
-        std::vector<double> v_same, v_sliding, v_disjoint;
+    const Committee* com[3]   = {&new_com_same, &new_com_sliding, &new_com_disjoint};
+    const char*      modename[3] = {"Same", "Sliding", "Disjoint"};
 
-        for (size_t rep = 0; rep < REPS; rep++) {
-            // Generate m random secrets
+    // Number of distinct parties in the union of P and P' (15 / 22 / 30).
+    // Every one of them verifies every one of the n' statements of a batch.
+    size_t uni[3];
+    for (size_t idx = 0; idx < 3; idx++) {
+        std::set<size_t> u(old_com.ids.begin(), old_com.ids.end());
+        u.insert(com[idx]->ids.begin(), com[idx]->ids.end());
+        uni[idx] = u.size();
+    }
+
+    // The values of m are swept inside the pass loop, for the reason given
+    // in bench_scalability_n.cpp.
+    std::map<size_t, std::vector<double>> v[3];
+
+    for (size_t rep = 0; rep < WARMUP + REPS; rep++) {
+        if (rep > 0 && COOLDOWN_S > 0)
+            std::this_thread::sleep_for(std::chrono::seconds(COOLDOWN_S));
+        std::cout << "\n--- pass " << (rep + 1) << "/" << (WARMUP + REPS)
+                  << (rep < WARMUP ? "  (warm-up, discarded)" : "")
+                  << " ---" << std::endl;
+
+        std::vector<size_t> pass_order = m_values;
+        if (SHUFFLE) std::shuffle(pass_order.begin(), pass_order.end(), rng);
+
+        for (size_t m : pass_order) {
+            if (CONFIG_COOLDOWN_S > 0)
+                std::this_thread::sleep_for(std::chrono::seconds(CONFIG_COOLDOWN_S));
             std::vector<Fr> secrets(m);
             for (auto& s : secrets) s = random_Fr();
 
-            // DPSS.Share (same initial shares for all modes)
+            // The three Handoffs start from the same shares
             auto shares = DPSS::Share(env.pp, env.parties, old_com, secrets);
 
-            // --- DPSS.Handoff (Same) ---
-            {
-                BatchStoreMap bs;
-                auto t0 = Clock::now();
-                auto new_shares = DPSS::Handoff(
-                    env.pp, old_com, new_com_same, shares,
-                    env.parties, bs);
-                auto t1 = Clock::now();
-                v_same.push_back(Ms(t1 - t0).count());
+            // Rotate which committee change is timed first
+            size_t off = rep % 3;
+            std::vector<std::map<size_t, ShareData>> out[3];
+            double t_ms[3];
+            size_t lv[3], ord[3];
 
-                // Verify
-                auto rr = DPSS::Reconstruct(env.pp, new_com_same, new_shares);
+            for (size_t k = 0; k < 3; k++) {
+                size_t idx = (k + off) % 3;
+                BatchStoreMap bs;
+                resetCoupledLambdaVerificationCount();
+                auto t0 = Clock::now();
+                out[idx] = DPSS::Handoff(env.pp, old_com, *com[idx], shares,
+                                         env.parties, bs);
+                auto t1 = Clock::now();
+                t_ms[idx] = Ms(t1 - t0).count();
+                lv[idx]   = coupledLambdaVerificationCount();
+                ord[idx]  = ++order;
+            }
+
+            // Correctness is checked only after every timing has been taken.
+            for (size_t idx = 0; idx < 3; idx++) {
+                auto rr = DPSS::Reconstruct(env.pp, *com[idx], out[idx]);
                 for (size_t ell = 0; ell < m; ell++) {
                     if (!rr[ell].success || !(rr[ell].secret == secrets[ell])) {
-                        std::cerr << "ERROR: Same mode reconstruction failed, m="
+                        std::cerr << "ERROR: " << modename[idx]
+                                  << " mode reconstruction failed, m="
                                   << m << " secret=" << ell << std::endl;
                         return 1;
                     }
                 }
-            }
-
-            // --- DPSS.Handoff (Sliding) ---
-            {
-                BatchStoreMap bs;
-                auto t0 = Clock::now();
-                auto new_shares = DPSS::Handoff(
-                    env.pp, old_com, new_com_sliding, shares,
-                    env.parties, bs);
-                auto t1 = Clock::now();
-                v_sliding.push_back(Ms(t1 - t0).count());
-
-                // Verify
-                auto rr = DPSS::Reconstruct(env.pp, new_com_sliding, new_shares);
-                for (size_t ell = 0; ell < m; ell++) {
-                    if (!rr[ell].success || !(rr[ell].secret == secrets[ell])) {
-                        std::cerr << "ERROR: Sliding mode reconstruction failed, m="
-                                  << m << " secret=" << ell << std::endl;
-                        return 1;
-                    }
+                if (lv[idx] != uni[idx] * com[idx]->n()) {
+                    std::cerr << "ERROR: " << modename[idx]
+                              << " mode performed " << lv[idx]
+                              << " statement verifications, expected "
+                              << uni[idx] * com[idx]->n() << std::endl;
+                    return 1;
                 }
+                raw << run_id << "," << (rep + 1) << "," << (rep < WARMUP ? 1 : 0)
+                    << "," << ord[idx] << "," << m << "," << modename[idx] << ","
+                    << old_com.n() << "," << com[idx]->n() << "," << uni[idx] << ","
+                    << t_ms[idx] << "," << lv[idx] << ","
+                    << std::chrono::duration<double>(Clock::now() - t_start).count() << "\n";
             }
+            raw.flush();
 
-            // --- DPSS.Handoff (Disjoint) ---
-            {
-                BatchStoreMap bs;
-                auto t0 = Clock::now();
-                auto new_shares = DPSS::Handoff(
-                    env.pp, old_com, new_com_disjoint, shares,
-                    env.parties, bs);
-                auto t1 = Clock::now();
-                v_disjoint.push_back(Ms(t1 - t0).count());
+            if (rep < WARMUP) continue;
+            for (size_t idx = 0; idx < 3; idx++) v[idx][m].push_back(t_ms[idx]);
 
-                // Verify
-                auto rr = DPSS::Reconstruct(env.pp, new_com_disjoint, new_shares);
-                for (size_t ell = 0; ell < m; ell++) {
-                    if (!rr[ell].success || !(rr[ell].secret == secrets[ell])) {
-                        std::cerr << "ERROR: Disjoint mode reconstruction failed, m="
-                                  << m << " secret=" << ell << std::endl;
-                        return 1;
-                    }
-                }
-            }
+            std::cout << std::fixed << std::setprecision(1)
+                      << "  m=" << std::setw(2) << m
+                      << "  Same=" << std::setw(8) << t_ms[0]
+                      << "  Sliding=" << std::setw(8) << t_ms[1]
+                      << "  Disjoint=" << std::setw(8) << t_ms[2]
+                      << std::endl;
         }
+    }
 
-        double med_same     = median(v_same);
-        double med_sliding  = median(v_sliding);
-        double med_disjoint = median(v_disjoint);
+    std::cout << "\n" << std::string(100, '-') << std::endl;
+    for (size_t m : m_values) {
+        double med_same     = median(v[0][m]);
+        double med_sliding  = median(v[1][m]);
+        double med_disjoint = median(v[2][m]);
         size_t residue = m % 8;
 
         csv << m << "," << residue << ","
-            << med_same << ","
-            << med_sliding << ","
-            << med_disjoint << ","
-            << (med_same / m) << ","
-            << (med_sliding / m) << ","
-            << (med_disjoint / m)
-            << std::endl;
+            << med_same << "," << med_sliding << "," << med_disjoint << ","
+            << (med_same / m) << "," << (med_sliding / m) << ","
+            << (med_disjoint / m) << std::endl;
 
         std::cout << std::fixed << std::setprecision(1)
                   << std::setw(5) << m
@@ -219,7 +219,7 @@ int main() {
                   << std::endl;
     }
 
-    csv.close();
-    std::cout << "\nResults written to evaluation/results/residue_class.csv" << std::endl;
+    std::cout << "\nResults written to evaluation/results/residue_class.csv"
+              << " (raw samples: residue_class_raw.csv)" << std::endl;
     return 0;
 }

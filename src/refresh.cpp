@@ -1,7 +1,4 @@
-// refresh.cpp
 #include "refresh.h"
-#include <stdexcept>
-#include <algorithm>
 
 // ================================================================
 // RefreshConstructor
@@ -17,37 +14,41 @@ void RefreshConstructor::receiveRec(const RefreshRec& rec) {
     received_ids_.insert(rec.party_id);
 }
 
-std::optional<Polynomial> RefreshConstructor::optimisticReconstruct() {
-    if (received_.size() < t_ + 2) return std::nullopt;
-
-    // Subset A: first t+1 received
-    std::vector<Fr> xs_A, ys_A;
+Polynomial RefreshConstructor::reconstructCandidate() const {
+    std::vector<Fr> xs, ys;
+    xs.reserve(t_ + 1);
+    ys.reserve(t_ + 1);
     for (size_t k = 0; k <= t_; k++) {
-        xs_A.push_back(int_to_Fr((int64_t)received_[k].party_id));
-        ys_A.push_back(received_[k].blinded_share);
+        xs.push_back(int_to_Fr((int64_t)received_[k].party_id));
+        ys.push_back(received_[k].blinded_share);
     }
-
-    // Subset B: offset by 1 (overlaps A by t points)
-    std::vector<Fr> xs_B, ys_B;
-    for (size_t k = 1; k <= t_ + 1; k++) {
-        xs_B.push_back(int_to_Fr((int64_t)received_[k].party_id));
-        ys_B.push_back(received_[k].blinded_share);
-    }
-
-    // Fast consistency check: compare f_A(0) vs f_B(0) without building
-    // full coefficient vectors.  If they agree, all t+2 shares lie on the
-    // same degree-t polynomial, so we do ONE full interpolation to get the
-    // polynomial needed for KZG_Eval (witness computation).
-    Fr sA = lagrange_eval_at_zero(xs_A, ys_A);
-    Fr sB = lagrange_eval_at_zero(xs_B, ys_B);
-
-    if (!(sA == sB)) return std::nullopt;
-
-    // Consistent: interpolate once using subset A.
-    return lagrange_interpolate(xs_A, ys_A);
+    return lagrange_interpolate(xs, ys);
 }
 
-std::optional<Polynomial> RefreshConstructor::worstPathReconstruct() {
+bool RefreshConstructor::pointsAgree(const Polynomial& a) const {
+    // The counting argument needs at least 2t+1 examined points. With fewer,
+    // the t corrupted shares could place all of them on a wrong degree-t curve.
+    if (received_.size() < 2 * t_ + 1) return false;
+
+    for (size_t k = t_ + 1; k < received_.size(); k++) {
+        Fr x  = int_to_Fr((int64_t)received_[k].party_id);
+        Fr ai = poly_eval(a, x);
+        if (!(ai == received_[k].blinded_share)) return false;
+    }
+    return true;
+}
+
+bool RefreshConstructor::commitmentAgrees(const Polynomial& a) const {
+    // Only used when fewer than 2t+1 shares have arrived. With 2t+1 or more,
+    // a candidate that disagrees with an examined share fails the commitment
+    // comparison as well.
+    if (received_.size() >= 2 * t_ + 1) return false;
+
+    G1 C_a = KZG_Commit(kzg_pk_, a);
+    return C_a == C_s_plus_r_;
+}
+
+std::optional<Polynomial> RefreshConstructor::pessimisticReconstruct() {
     std::vector<Fr> valid_xs, valid_ys;
 
     for (const auto& rec : received_) {
@@ -62,27 +63,34 @@ std::optional<Polynomial> RefreshConstructor::worstPathReconstruct() {
             }
         }
     }
-    return std::nullopt; // not enough valid shares
+    return std::nullopt; // fewer than t+1 valid shares
 }
 
 std::optional<RefreshRef> RefreshConstructor::tryReconstruct() {
-    if (received_.size() < t_ + 2) return std::nullopt;
+    last_path_ = RefreshPath::None;
+    if (received_.size() < t_ + 1) return std::nullopt;
 
-    // Try optimistic path first
-    auto poly_opt = optimisticReconstruct();
+    std::optional<Polynomial> poly_opt;
 
-    // Fall back to worst path
-    if (!poly_opt.has_value()) {
-        poly_opt = worstPathReconstruct();
+    // Candidate from the first t+1 received shares (A)
+    Polynomial a = reconstructCandidate();
+
+    if (pointsAgree(a)) {
+        last_path_ = RefreshPath::Points;
+        poly_opt   = a;
+    } else if (commitmentAgrees(a)) {
+        last_path_ = RefreshPath::Commitment;
+        poly_opt   = a;
+    } else {
+        poly_opt = pessimisticReconstruct();
+        if (poly_opt.has_value()) last_path_ = RefreshPath::Pessimistic;
     }
 
     if (!poly_opt.has_value()) return std::nullopt;
 
-    const Polynomial& poly = poly_opt.value();
-
-    // Compute s+r = poly(0) and witness at 0
+    // s+r and its evaluation witness at 0
     Fr zero = int_to_Fr(0);
-    auto [s_plus_r, w0] = KZG_Eval(kzg_pk_, poly, zero);
+    auto [s_plus_r, w0] = KZG_Eval(kzg_pk_, poly_opt.value(), zero);
 
     RefreshRef ref;
     ref.blinded_secret = s_plus_r;
@@ -134,46 +142,34 @@ RefreshResult RefreshParty::processRef(
     G1 C_s_plus_r;
     G1::add(C_s_plus_r, C_s, C_r);
 
-    // Verify correctness of broadcasted s+r
+    // Verify the broadcast s+r; a failure exposes a corrupted constructor
     Fr zero = int_to_Fr(0);
     if (!KZG_VerifyEval(kzg_pk_, C_s_plus_r,
                         zero, ref.blinded_secret,
                         ref.witness_at_0)) {
-        // Constructor is corrupted
         result.success = false;
         return result;
     }
 
     result.success = true;
 
-    // New committee: unblind
+    // A member of the new committee removes the mask
     if (is_new_) {
         // hat_s_i = (s+r) - rhat_i
         Fr::sub(result.new_share, ref.blinded_secret, rhat_i);
 
-        // C([s]_t') = C([s+r]_t) * C([rhat]_t')^{-1}
-        // Note: [s]_t' is defined as the polynomial (s+r) - [rhat]_t'
-        // where (s+r) is treated as a constant polynomial
-        // C(const_{s+r}) = (s+r) * g1^1 = g1^{s+r}
-        // So C([s]_t') = C(const_{s+r}) * C([rhat]_t')^{-1}
-        
-        // Compute C(const_{s+r}) = (s+r) * g1
+        // [s]_t' is the constant polynomial s+r minus [rhat]_t', so
+        // C([s]_t') = g1^{s+r} * C([rhat]_t')^{-1}
         G1 C_const_sr;
         G1::mul(C_const_sr, kzg_pk_.g1Powers[0], ref.blinded_secret);
-        
-        // C([s]_t') = C(const_{s+r}) * Chat_r^{-1}
         G1 Chat_r_inv;
         G1::neg(Chat_r_inv, Chat_r);
         G1::add(result.C_new, C_const_sr, Chat_r_inv);
 
-        // hat_w_i([s]_t') = w_i(const_{s+r}) * (what_r_i)^{-1}
-        // For constant polynomial f(X) = c, the witness at point i is:
-        // w_i = g1^{(c - c)/(alpha - i)} = g1^0 = identity
-        // Therefore: hat_w_i([s]_t') = identity * what_r_i^{-1} = what_r_i^{-1}
+        // The witness of a constant polynomial is the identity, so
+        // hat_w_i([s]_t') = (what_r_i)^{-1}
         G1::neg(result.new_witness, what_r_i);
     }
 
     return result;
 }
-// ====== END OF FILE: refresh.cpp ======
-

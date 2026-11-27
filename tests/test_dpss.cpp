@@ -1,16 +1,10 @@
-// tests/test_dpss.cpp
 #include "dpss.h"
 #include "utils.h"
 #include <cassert>
 #include <iostream>
 
-using BatchStoreMap = std::unordered_map<size_t,
-    std::unordered_map<BatchKey,
-        std::vector<BatchSlot>,
-        BatchKeyHash>>;
-
 // ----------------------------------------------------------------
-// Helper: create test environment with registered parties
+// Public parameters with registered parties 1..max_party_id
 // ----------------------------------------------------------------
 struct DPSSTestEnv {
     PublicParams pp;
@@ -20,8 +14,7 @@ struct DPSSTestEnv {
         pp = DPSS::Setup(D);
         for (size_t i = 1; i <= max_party_id; i++) {
             Party p(i);
-            BLSPoP pop = BLS_GenPoP(p.bls_kp.sk, p.bls_kp.pk);
-            pp.registry.registerParty(i, p.bls_kp.pk, pop);
+            pp.registry.registerParty(i, p.bls_kp.pk, p.bls_pop);
             parties.push_back(p);
         }
     }
@@ -106,7 +99,7 @@ void test_multi_secret_share_and_handoff() {
     }
 
     // Handoff all 3 secrets to new committee
-    // n'=5, t'=2 → n'-t'=3 slots per batch → exactly 1 batch generation
+    // n'=5, t'=2: one batch yields n'-t'=3 coupled sharings
     Committee c1;
     c1.ids = {3, 4, 5, 6, 7};
     c1.t   = 2;
@@ -229,47 +222,29 @@ void test_secrecy_below_threshold() {
 void test_corrupt_constructor() {
     std::cout << "[DPSS] test_corrupt_constructor ... ";
 
-    DPSSTestEnv env(5, 32);
+    KZGPublicKey kzg_pk = KZG_Setup(32);
 
-    Committee committee;
-    committee.ids = {1, 2, 3, 4, 5};
-    committee.t   = 2;
-
-    Fr secret = random_Fr();
-    std::vector<Fr> secrets = { secret };
-    auto shares = DPSS::Share(env.pp, env.parties, committee, secrets);
-
-    // Simulate corrupt constructor by directly testing RefreshParty.processRef
-    KZGParams kzg = KZG_Setup(32);
-
-    Polynomial f_s = random_polynomial(2);
-    f_s[0] = secret;
-    Polynomial f_r = random_polynomial(2);
-
-    G1 C_s = KZG_Commit(kzg.pk, f_s);
-    G1 C_r = KZG_Commit(kzg.pk, f_r);
-
-    Fr s_val = poly_eval(f_s, int_to_Fr(0));
-    Fr r_val = poly_eval(f_r, int_to_Fr(0));
-
-    // Corrupt constructor broadcasts wrong value
-    Fr wrong_s_plus_r = random_Fr();
-    G1 fake_w; fake_w.clear();
-
-    RefreshRef bad_ref;
-    bad_ref.blinded_secret = wrong_s_plus_r;
-    bad_ref.witness_at_0   = fake_w;
-
-    RefreshParty party(kzg.pk, 1, false, true);
-
+    // [s]_t, the mask [r]_t and its coupled sharing [rhat]_t'
+    Polynomial f_s    = random_polynomial(2);
+    Polynomial f_r    = random_polynomial(2);
     Polynomial f_rhat = random_polynomial(2);
-    f_rhat[0] = r_val;
-    G1 Chat_r = KZG_Commit(kzg.pk, f_rhat);
-    Fr rhat_1 = poly_eval(f_rhat, int_to_Fr(1));
-    auto [rhat_1_val, what_r_1] = KZG_Eval(kzg.pk, f_rhat, int_to_Fr(1));
+    f_rhat[0] = f_r[0];
+
+    G1 C_s    = KZG_Commit(kzg_pk, f_s);
+    G1 C_r    = KZG_Commit(kzg_pk, f_r);
+    G1 Chat_r = KZG_Commit(kzg_pk, f_rhat);
+
+    // The constructor broadcasts a wrong value with an invalid witness
+    RefreshRef bad_ref;
+    bad_ref.blinded_secret = random_Fr();
+    bad_ref.witness_at_0.clear();
+
+    // Party 1 of the new committee rejects it
+    RefreshParty party(kzg_pk, 1, false, true);
+    auto [rhat_1, what_r_1] = KZG_Eval(kzg_pk, f_rhat, int_to_Fr(1));
 
     RefreshResult rr = party.processRef(
-        bad_ref, C_s, C_r, Chat_r, rhat_1_val, what_r_1);
+        bad_ref, C_s, C_r, Chat_r, rhat_1, what_r_1);
 
     assert(!rr.success);
 
@@ -392,12 +367,11 @@ void test_forward_secrecy_cross_epoch() {
         env.pp, committee, committee,
         old_shares, env.parties, batch_stores);
 
-    // Attacker has t=2 old shares (parties 1,2) and t=2 new shares (parties 3,4)
-    // Total = 2t = 4 shares, but from different polynomials
-    // Neither set alone is sufficient (need t+1=3)
-    // Combined set should NOT allow reconstruction of the secret
+    // The adversary holds t=2 old shares (parties 1, 2) and t=2 new shares
+    // (parties 3, 4). The 2t shares lie on two different polynomials and
+    // must not allow reconstruction.
 
-    // Attempt 1: use old shares {1,2} to reconstruct → should fail (only 2 < t+1=3)
+    // Attempt 1: old shares {1,2} alone, fewer than t+1
     {
         G1 C_old = old_shares[0].at(1).C;
         Reconstructor recon(env.pp.kzg_pk, 2, C_old);
@@ -411,7 +385,7 @@ void test_forward_secrecy_cross_epoch() {
         assert(!result.has_value());
     }
 
-    // Attempt 2: use new shares {3,4} to reconstruct → should fail (only 2 < t+1=3)
+    // Attempt 2: new shares {3,4} alone, fewer than t+1
     {
         G1 C_new = new_shares[0].at(3).C;
         Reconstructor recon(env.pp.kzg_pk, 2, C_new);
@@ -425,18 +399,18 @@ void test_forward_secrecy_cross_epoch() {
         assert(!result.has_value());
     }
 
-    // Attempt 3: mix old shares {1,2} with new shares {3,4} against new commitment
-    // The old shares are on a different polynomial, so KZG verification will reject them
+    // Attempt 3: old shares {1,2} and new shares {3,4} against the new
+    // commitment
     {
         G1 C_new = new_shares[0].at(3).C;
         Reconstructor recon(env.pp.kzg_pk, 2, C_new);
 
-        // Old shares (wrong polynomial for new commitment)
+        // Old shares, not on the polynomial of the new commitment
         ReconRec r1; r1.party_id=1; r1.share=old_shares[0][1].share;
                      r1.witness=old_shares[0][1].witness;
         ReconRec r2; r2.party_id=2; r2.share=old_shares[0][2].share;
                      r2.witness=old_shares[0][2].witness;
-        // New shares (correct polynomial)
+        // New shares
         ReconRec r3; r3.party_id=3; r3.share=new_shares[0][3].share;
                      r3.witness=new_shares[0][3].witness;
         ReconRec r4; r4.party_id=4; r4.share=new_shares[0][4].share;
@@ -447,16 +421,10 @@ void test_forward_secrecy_cross_epoch() {
         recon.receiveShare(r3);
         recon.receiveShare(r4);
 
+        // The candidate interpolated from mixed shares does not match the
+        // commitment, and the pessimistic path finds only two valid shares.
         auto result = recon.tryReconstruct();
-        if (result.has_value() && result->success) {
-            // If reconstruction somehow succeeded (e.g. optimistic path
-            // happened to match), verify it got the RIGHT secret.
-            assert(result->secret == secrets[0]);
-        }
-        // Most likely: optimistic path fails (inconsistent subsets),
-        // worst path filters out old shares via KZG (only 2 valid < t+1=3),
-        // so reconstruction fails. This is the expected outcome:
-        // the attacker cannot get a wrong secret accepted.
+        assert(result.has_value() && !result->success);
     }
 
     std::cout << "PASS\n";
@@ -476,4 +444,3 @@ int main() {
     std::cout << "[DPSS] All tests passed.\n";
     return 0;
 }
-// ====== END OF FILE: tests/test_dpss.cpp ======

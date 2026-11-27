@@ -1,33 +1,32 @@
-// kzg.cpp
 #include "kzg.h"
+#include <algorithm>
 #include <stdexcept>
-#include <cassert>
 
 // ================================================================
 // Setup
 // ================================================================
-KZGParams KZG_Setup(size_t D) {
-    KZGParams params;
-    params.pk.D = D;
-    params.sk.alpha = random_nonzero_Fr();
+KZGPublicKey KZG_Setup(size_t D) {
+    KZGPublicKey pk;
+    pk.D = D;
+
+    // The trapdoor exists only inside this function: whoever learns it can
+    // forge evaluation and degree proofs.
+    Fr alpha = random_nonzero_Fr();
 
     G1 g1; G2 g2;
     hashAndMapToG1(g1, "DPSS_KZG_G1", 11);
     hashAndMapToG2(g2, "DPSS_KZG_G2", 11);
 
-    params.pk.g1Powers.resize(D + 1);
-    params.pk.g2Powers.resize(D + 1);
+    pk.g1Powers.resize(D + 1);
+    pk.g2Powers.resize(D + 1);
 
     Fr alphaPow = int_to_Fr(1);
     for (size_t j = 0; j <= D; j++) {
-        G1::mul(params.pk.g1Powers[j], g1, alphaPow);
-        G2::mul(params.pk.g2Powers[j], g2, alphaPow);
-        Fr::mul(alphaPow, alphaPow, params.sk.alpha);
+        G1::mul(pk.g1Powers[j], g1, alphaPow);
+        G2::mul(pk.g2Powers[j], g2, alphaPow);
+        Fr::mul(alphaPow, alphaPow, alpha);
     }
-    // Destroy toxic waste: alpha must not persist after Setup.
-    // Any party who learns alpha can forge arbitrary KZG proofs.
-    params.sk.alpha = int_to_Fr(0);
-    return params;
+    return pk;
 }
 
 // ================================================================
@@ -67,9 +66,8 @@ G1 KZG_ProveDeg(const KZGPublicKey& pk, const Polynomial& f, size_t d) {
 // ================================================================
 // VerifyDeg
 //
-// Optimisation: merge two pairings into one millerLoop + finalExp.
-// e(C, g2^shift) == e(C_star, g2^0)
-// Equivalent to: finalExp(millerLoop(C, g2^shift) * millerLoop(-C_star, g2)) == 1
+// Checks e(C, g2^{alpha^{D-d}}) == e(C_star, g2) as a product of two Miller
+// loops followed by a single final exponentiation.
 // ================================================================
 bool KZG_VerifyDeg(const KZGPublicKey& pk, const G1& C, const G1& C_star, size_t d) {
     if (d > pk.D) return false;
@@ -101,10 +99,8 @@ std::pair<Fr, G1> KZG_Eval(const KZGPublicKey& pk, const Polynomial& f, const Fr
 // ================================================================
 // VerifyEval
 //
-// Optimisation: merge two pairings into one millerLoop + finalExp.
-// e(C - eta*g1, g2) == e(w, g2^alpha - zeta*g2)
-// Equivalent to: finalExp(millerLoop(C-eta*g1, g2) * millerLoop(-w, g2^alpha-zeta*g2)) == 1
-// Saves ~40% pairing time (only one finalExp required).
+// Checks e(C - eta*g1, g2) == e(w, g2^alpha - zeta*g2) as a product of two
+// Miller loops followed by a single final exponentiation.
 // ================================================================
 bool KZG_VerifyEval(const KZGPublicKey& pk, const G1& C,
                     const Fr& zeta, const Fr& eta, const G1& w) {
@@ -114,13 +110,12 @@ bool KZG_VerifyEval(const KZGPublicKey& pk, const G1& C,
     G1 lhs_base;
     G1::sub(lhs_base, C, eta_g1);
 
-    // rhs_base = g2^{alpha} - zeta*g2
+    // rhs_base = g2^alpha - zeta*g2
     G2 zeta_g2;
     G2::mul(zeta_g2, pk.g2Powers[0], zeta);
     G2 rhs_base;
     G2::sub(rhs_base, pk.g2Powers[1], zeta_g2);
 
-    // Negate w to combine into single finalExp
     G1 neg_w;
     G1::neg(neg_w, w);
 
@@ -135,7 +130,7 @@ bool KZG_VerifyEval(const KZGPublicKey& pk, const G1& C,
 }
 
 // ================================================================
-// Homomorphic helpers
+// Linear combination of commitments
 // ================================================================
 G1 KZG_CommitLinearComb(const std::vector<G1>& commits, const std::vector<Fr>& coeffs) {
     if (commits.size() != coeffs.size())
@@ -148,10 +143,6 @@ G1 KZG_CommitLinearComb(const std::vector<G1>& commits, const std::vector<Fr>& c
         G1::add(result, result, term);
     }
     return result;
-}
-
-G1 KZG_WitnessLinearComb(const std::vector<G1>& witnesses, const std::vector<Fr>& coeffs) {
-    return KZG_CommitLinearComb(witnesses, coeffs);
 }
 
 // ================================================================
@@ -189,7 +180,7 @@ Polynomial poly_scalar_mul(const Polynomial& f, const Fr& c) {
     return r;
 }
 
-// Synthetic division: (f(X) - eta) / (X - zeta)
+// Synthetic division of f(X) - eta by X - zeta.
 Polynomial poly_divide_linear(const Polynomial& f, const Fr& zeta, const Fr& eta) {
     if (f.empty()) return {};
     Polynomial h = f;
@@ -217,7 +208,7 @@ Polynomial lagrange_interpolate(const std::vector<Fr>& xs, const std::vector<Fr>
     Polynomial result(n, int_to_Fr(0));
 
     for (size_t i = 0; i < n; i++) {
-        // Compute barycentric weight: denom = prod_{j!=i}(x_i - x_j)
+        // denom = prod_{j!=i} (x_i - x_j)
         Fr denom = int_to_Fr(1);
         for (size_t j = 0; j < n; j++) {
             if (j == i) continue;
@@ -228,25 +219,21 @@ Polynomial lagrange_interpolate(const std::vector<Fr>& xs, const std::vector<Fr>
         Fr denom_inv;
         Fr::inv(denom_inv, denom);
 
-        Fr coeff; // y_i / denom
+        Fr coeff;  // y_i / denom
         Fr::mul(coeff, ys[i], denom_inv);
 
-        // Build numerator poly: prod_{j!=i} (X - x_j)
-        Polynomial num = {int_to_Fr(1)}; // start with 1
+        // num = prod_{j!=i} (X - x_j)
+        Polynomial num = {int_to_Fr(1)};
         for (size_t j = 0; j < n; j++) {
             if (j == i) continue;
-            // multiply by (X - x_j)
-            Polynomial factor(2, int_to_Fr(0));
-            Fr::neg(factor[0], xs[j]); // -x_j
-            factor[1] = int_to_Fr(1);  // X
-            // num = num * factor
+            Fr neg_xj;
+            Fr::neg(neg_xj, xs[j]);
             Polynomial tmp(num.size() + 1, int_to_Fr(0));
             for (size_t a = 0; a < num.size(); a++) {
-                Fr t0, t1;
-                Fr::mul(t0, num[a], factor[0]);
-                Fr::mul(t1, num[a], factor[1]);
+                Fr t0;
+                Fr::mul(t0, num[a], neg_xj);
                 Fr::add(tmp[a],   tmp[a],   t0);
-                Fr::add(tmp[a+1], tmp[a+1], t1);
+                Fr::add(tmp[a+1], tmp[a+1], num[a]);
             }
             num = tmp;
         }
@@ -265,7 +252,7 @@ Polynomial random_polynomial(size_t degree) {
     Polynomial f(degree + 1);
     for (size_t i = 0; i <= degree; i++)
         f[i].setByCSPRNG();
-    // Ensure leading coefficient is non-zero
+    // The leading coefficient is non-zero, so the degree is exact.
     while (f[degree].isZero())
         f[degree].setByCSPRNG();
     return f;
@@ -292,17 +279,9 @@ bool poly_equal(const Polynomial& f1, const Polynomial& f2) {
 // ================================================================
 // lagrange_eval_at_zero
 //
-// Optimisation: Montgomery batch-inversion trick reduces n Fr::inv
-// calls to 1 Fr::inv + 3(n-1) Fr::mul calls.
-//
-// Algorithm:
-//   1. Compute denom_i = prod_{j!=i}(x_i - x_j) and
-//      num_i = prod_{j!=i}(-x_j) for each i.
-//   2. Use prefix/suffix products + one inversion to batch-invert
-//      all denom_i values.
-//   3. Accumulate y_i * num_i * denom_inv_i.
-//
-// Total cost: O(n^2) multiplications + 1 inversion (vs. n inversions).
+// sum_i y_i * num_i / denom_i with num_i = prod_{j!=i} (-x_j) and
+// denom_i = prod_{j!=i} (x_i - x_j). The n denominators are inverted
+// together with one field inversion (Montgomery batch inversion).
 // ================================================================
 Fr lagrange_eval_at_zero(const std::vector<Fr>& xs, const std::vector<Fr>& ys) {
     size_t n = xs.size();
@@ -310,10 +289,8 @@ Fr lagrange_eval_at_zero(const std::vector<Fr>& xs, const std::vector<Fr>& ys) {
     if (n != ys.size())
         throw std::invalid_argument("lagrange_eval_at_zero: size mismatch");
 
-    // Trivial case: single point
     if (n == 1) return ys[0];
 
-    // Step 1: Compute num_i = prod_{j!=i}(-x_j) and denom_i = prod_{j!=i}(x_i - x_j)
     std::vector<Fr> nums(n), denoms(n);
     for (size_t i = 0; i < n; i++) {
         Fr num   = int_to_Fr(1);
@@ -332,28 +309,25 @@ Fr lagrange_eval_at_zero(const std::vector<Fr>& xs, const std::vector<Fr>& ys) {
         denoms[i] = denom;
     }
 
-    // Step 2: Montgomery batch inversion
     // prefix[i] = denom[0] * denom[1] * ... * denom[i]
     std::vector<Fr> prefix(n);
     prefix[0] = denoms[0];
     for (size_t i = 1; i < n; i++)
         Fr::mul(prefix[i], prefix[i-1], denoms[i]);
 
-    // Single inversion: inv_all = 1 / (denom[0]*...*denom[n-1])
+    // inv_all = 1 / (denom[0] * ... * denom[n-1])
     Fr inv_all;
     Fr::inv(inv_all, prefix[n-1]);
 
-    // Recover each denom_inv[i] right-to-left using the prefix products.
+    // Recover each inverse from right to left: inv_all is the inverse of the
+    // product of the first i+1 denominators at the start of iteration i.
     std::vector<Fr> denom_invs(n);
     for (size_t i = n - 1; i > 0; i--) {
-        // denom_invs[i] = inv_all * prefix[i-1]
         Fr::mul(denom_invs[i], inv_all, prefix[i-1]);
-        // Shrink inv_all to the inverse of the first i denominators.
         Fr::mul(inv_all, inv_all, denoms[i]);
     }
     denom_invs[0] = inv_all;
 
-    // Step 3: Accumulate
     Fr result = int_to_Fr(0);
     for (size_t i = 0; i < n; i++) {
         Fr Li0, term;
@@ -364,4 +338,3 @@ Fr lagrange_eval_at_zero(const std::vector<Fr>& xs, const std::vector<Fr>& ys) {
 
     return result;
 }
-// ====== END OF FILE: kzg.cpp ======

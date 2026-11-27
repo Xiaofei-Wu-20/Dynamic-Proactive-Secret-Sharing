@@ -1,24 +1,22 @@
-// tests/test_vss.cpp
 #include "dpss.h"
 #include "utils.h"
 #include <cassert>
 #include <iostream>
 
-// Helper: setup registry and parties
+// KZG parameters and a committee of n registered parties
 struct VSSTestEnv {
-    KZGParams               kzg;
+    KZGPublicKey            kzg_pk;
     BLSRegistry             registry;
     std::vector<Party>      parties;
     Committee               committee;
 
     VSSTestEnv(size_t n, size_t t) {
-        kzg = KZG_Setup(32);
+        kzg_pk = KZG_Setup(32);
         committee.t = t;
 
         for (size_t i = 1; i <= n; i++) {
             Party p(i);
-            BLSPoP pop = BLS_GenPoP(p.bls_kp.sk, p.bls_kp.pk);
-            registry.registerParty(i, p.bls_kp.pk, pop);
+            registry.registerParty(i, p.bls_kp.pk, p.bls_pop);
             parties.push_back(p);
             committee.ids.push_back(i);
         }
@@ -33,13 +31,13 @@ void test_vss_honest_dealer() {
     Polynomial f = random_polynomial(2);
     f[0] = secret;
 
-    VSSDealer dealer(env.kzg.pk, env.registry, env.committee.ids, 2);
+    VSSDealer dealer(env.kzg_pk, env.registry, env.committee.ids, 2);
     auto dis_msgs = dealer.distribute(f);
 
     std::map<size_t, VSSParty> vss_parties;
     for (size_t i = 1; i <= 5; i++) {
         vss_parties.emplace(i, VSSParty(
-            env.kzg.pk, env.registry,
+            env.kzg_pk, env.registry,
             i, env.parties[i-1].bls_kp.sk,
             env.committee.ids, 2));
     }
@@ -86,13 +84,13 @@ void test_vss_missing_parties() {
     Polynomial f = random_polynomial(2);
     Fr secret = f[0];
 
-    VSSDealer dealer(env.kzg.pk, env.registry, env.committee.ids, 2);
+    VSSDealer dealer(env.kzg_pk, env.registry, env.committee.ids, 2);
     auto dis_msgs = dealer.distribute(f);
 
     std::map<size_t, VSSParty> vss_parties;
     for (size_t i = 1; i <= 7; i++) {
         vss_parties.emplace(i, VSSParty(
-            env.kzg.pk, env.registry,
+            env.kzg_pk, env.registry,
             i, env.parties[i-1].bls_kp.sk,
             env.committee.ids, 2));
     }
@@ -125,7 +123,7 @@ void test_vss_malicious_dealer() {
     VSSTestEnv env(5, 2);
 
     Polynomial f = random_polynomial(2);
-    VSSDealer dealer(env.kzg.pk, env.registry, env.committee.ids, 2);
+    VSSDealer dealer(env.kzg_pk, env.registry, env.committee.ids, 2);
     auto dis_msgs = dealer.distribute(f);
 
     // Corrupt share for party 1
@@ -134,7 +132,7 @@ void test_vss_malicious_dealer() {
     std::map<size_t, VSSParty> vss_parties;
     for (size_t i = 1; i <= 5; i++) {
         vss_parties.emplace(i, VSSParty(
-            env.kzg.pk, env.registry,
+            env.kzg_pk, env.registry,
             i, env.parties[i-1].bls_kp.sk,
             env.committee.ids, 2));
     }
@@ -172,15 +170,17 @@ void test_vss_dkg_mode() {
 
     for (size_t i = 1; i <= 5; i++) {
         polys[i] = random_polynomial(2);
+        // one instance per dealer: tag (sid = 0, dealer = i)
         dealers.emplace(i, VSSDealer(
-            env.kzg.pk, env.registry, env.committee.ids, 2));
+            env.kzg_pk, env.registry, env.committee.ids, 2,
+            /*sid*/ 0, /*dealer_id*/ i));
         all_dis[i] = dealers.at(i).distribute(polys[i]);
     }
 
     std::map<size_t, VSSParty> vss_parties;
     for (size_t i = 1; i <= 5; i++) {
         vss_parties.emplace(i, VSSParty(
-            env.kzg.pk, env.registry,
+            env.kzg_pk, env.registry,
             i, env.parties[i-1].bls_kp.sk,
             env.committee.ids, 2));
     }
@@ -236,13 +236,74 @@ void test_vss_dkg_mode() {
     std::cout << "PASS\n";
 }
 
+// Algorithm 1 certificate semantics: one acknowledged statement per instance
+// (sid, dealer), no overwrite by a second statement, and a party outside the
+// signer set replenishes its share from the certificate's open set.
+void test_vss_instance_lock_and_openset() {
+    std::cout << "[VSS] test_instance_lock_and_openset (n=5, t=2) ... ";
+    VSSTestEnv env(5, 2);
+
+    Polynomial f1 = random_polynomial(2);
+    Polynomial f2 = random_polynomial(2);
+
+    // Two statements for the same instance (sid = 9, dealer = 1)
+    VSSDealer d1(env.kzg_pk, env.registry, env.committee.ids, 2, 9, 1);
+    VSSDealer d2(env.kzg_pk, env.registry, env.committee.ids, 2, 9, 1);
+    auto dis1 = d1.distribute(f1);
+    auto dis2 = d2.distribute(f2);
+
+    std::map<size_t, VSSParty> vss_parties;
+    for (size_t i = 1; i <= 5; i++) {
+        vss_parties.emplace(i, VSSParty(
+            env.kzg_pk, env.registry,
+            i, env.parties[i-1].bls_kp.sk,
+            env.committee.ids, 2));
+    }
+
+    // Parties 1..4 acknowledge the first statement; party 5 stays silent
+    for (size_t i = 1; i <= 4; i++) {
+        auto ack = vss_parties.at(i).processDis(dis1.at(i));
+        assert(ack.has_value());
+        d1.receiveAck(ack.value());
+    }
+
+    // The second statement of the same instance is ignored by every party
+    // that already processed one, so the second dealer gets no certificate
+    for (size_t i = 1; i <= 4; i++) {
+        auto ack = vss_parties.at(i).processDis(dis2.at(i));
+        assert(!ack.has_value());
+    }
+    assert(!d2.buildFin().has_value());
+
+    auto fin1 = d1.buildFin();
+    assert(fin1.has_value());
+    assert(fin1->I.size() == 1 && fin1->I[0] == 5);
+
+    // A certificate carrying the second statement does not verify
+    VSSFin fin2 = fin1.value();
+    fin2.lambda = dis2.at(1).lambda;
+    assert(!vss_parties.at(2).processFin(fin2).success);
+
+    // Acknowledged parties keep their acknowledged share, the silent party
+    // replenishes from the open set; every stored share lies on f1
+    for (size_t i = 1; i <= 5; i++) {
+        VSSResult vr = vss_parties.at(i).processFin(fin1.value());
+        assert(vr.success);
+        assert(vr.share == poly_eval(f1, int_to_Fr((int64_t)i)));
+        assert(KZG_VerifyEval(env.kzg_pk, vr.C, int_to_Fr((int64_t)i),
+                              vr.share, vr.witness));
+    }
+
+    std::cout << "PASS\n";
+}
+
 int main() {
     mcl_init();
     test_vss_honest_dealer();
     test_vss_missing_parties();
     test_vss_malicious_dealer();
     test_vss_dkg_mode();
+    test_vss_instance_lock_and_openset();
     std::cout << "[VSS] All tests passed.\n";
     return 0;
 }
-// ====== END OF FILE: tests/test_vss.cpp ======
